@@ -16,10 +16,14 @@ namespace LiveCaptionsTranslator
         private static Caption? caption = null;
         private static Setting? setting = null;
 
-        private static readonly ConcurrentQueue<string> pendingTextQueue = new();
+        // `KeepOriginal`: the line is already in the target language, so it is shown as it is.
+        private record PendingLine(string Text, bool KeepOriginal = false);
+        private static readonly ConcurrentQueue<PendingLine> pendingTextQueue = new();
         // Recent lines from OpenAI speech recognition, for the overlay history.
         private static readonly Queue<string> recentTranscripts = new();
         private static readonly TranslationTaskQueue translationTaskQueue = new();
+        private static readonly object sourceSwitchLock = new();
+        private static TranslationHistoryEntry? lastSessionTranslation = null;
 
         public static AutomationElement? Window
         {
@@ -65,14 +69,17 @@ namespace LiveCaptionsTranslator
         /// </summary>
         public static void ApplyCaptionSource()
         {
-            isSwitchingSource = true;
-            try
+            lock (sourceSwitchLock)
             {
-                ApplyCaptionSourceCore();
-            }
-            finally
-            {
-                isSwitchingSource = false;
+                isSwitchingSource = true;
+                try
+                {
+                    ApplyCaptionSourceCore();
+                }
+                finally
+                {
+                    isSwitchingSource = false;
+                }
             }
         }
 
@@ -132,20 +139,31 @@ namespace LiveCaptionsTranslator
         /// </summary>
         public static void SwitchToLiveCaptionsForCredit()
         {
-            if (!Setting.Transcription.IsOpenAI)
-                return;
-            // Wait for a prewarm in progress instead of launching LiveCaptions twice.
-            while (isPrewarmingLiveCaptions)
-                Thread.Sleep(100);
-            Setting.Transcription.Source = TranscriptionSetting.SOURCE_LIVECAPTIONS;
-            ApplyCaptionSource();
-            ShowNotice("[WARNING] OpenAI API credit is used up. Switched to Windows LiveCaptions.");
+            lock (sourceSwitchLock)
+            {
+                if (!Setting.Transcription.IsOpenAI)
+                    return;
+                // Wait for a prewarm in progress instead of launching LiveCaptions twice.
+                while (isPrewarmingLiveCaptions)
+                    Thread.Sleep(100);
+                isSwitchingSource = true;
+                try
+                {
+                    Setting.Transcription.Source = TranscriptionSetting.SOURCE_LIVECAPTIONS;
+                    ApplyCaptionSourceCore();
+                    ShowNotice("[WARNING] OpenAI API credit is used up. Switched to Windows LiveCaptions.");
+                }
+                finally
+                {
+                    isSwitchingSource = false;
+                }
+            }
         }
 
         /// <summary>
         /// A finished sentence from OpenAI speech recognition: display it and queue it for translation.
         /// </summary>
-        public static void SubmitTranscript(string text)
+        public static void SubmitTranscript(string text, string? detectedLanguage = null)
         {
             Caption.OriginalCaption = text;
             Caption.DisplayOriginalCaption = TextUtil.ShortenDisplaySentence(text, TextUtil.VERYLONG_THRESHOLD);
@@ -156,7 +174,9 @@ namespace LiveCaptionsTranslator
                     recentTranscripts.Dequeue();
                 recentTranscripts.Enqueue(text);
             }
-            pendingTextQueue.Enqueue(text);
+            // Don't translate (or pay for) what is already in the target language, e.g. Korean for a Korean user.
+            pendingTextQueue.Enqueue(new PendingLine(text,
+                TextUtil.IsInLanguage(text, detectedLanguage, Setting.TargetLanguage)));
         }
 
         /// <summary>
@@ -282,10 +302,11 @@ namespace LiveCaptionsTranslator
                     Caption.OriginalCaption = latestCaption;
 
                     idleCount = 0;
-                    if (Array.IndexOf(TextUtil.PUNC_EOS, Caption.OriginalCaption[^1]) != -1)
+                    if (Caption.OriginalCaption.Length > 0 &&
+                        Array.IndexOf(TextUtil.PUNC_EOS, Caption.OriginalCaption[^1]) != -1)
                     {
                         syncCount = 0;
-                        pendingTextQueue.Enqueue(Caption.OriginalCaption);
+                        pendingTextQueue.Enqueue(new PendingLine(Caption.OriginalCaption));
                     }
                     else if (Encoding.UTF8.GetByteCount(Caption.OriginalCaption) >= TextUtil.SHORT_THRESHOLD)
                         syncCount++;
@@ -295,11 +316,12 @@ namespace LiveCaptionsTranslator
 
                 // `TranslateFlag` determines whether this sentence should be translated.
                 // When `OriginalCaption` remains unchanged, `idleCount` +1; when `OriginalCaption` changes, `MaxSyncInterval` +1.
-                if (syncCount > Setting.MaxSyncInterval ||
-                    idleCount == Setting.MaxIdleInterval)
+                if (!string.IsNullOrWhiteSpace(Caption.OriginalCaption) &&
+                    (syncCount > Setting.MaxSyncInterval ||
+                     idleCount == Setting.MaxIdleInterval))
                 {
                     syncCount = 0;
-                    pendingTextQueue.Enqueue(Caption.OriginalCaption);
+                    pendingTextQueue.Enqueue(new PendingLine(Caption.OriginalCaption));
                 }
 
                 Thread.Sleep(25);
@@ -310,29 +332,45 @@ namespace LiveCaptionsTranslator
         {
             while (true)
             {
-                // Check LiveCaptions.exe still alive
-                if (Window == null && !Setting.Transcription.IsOpenAI && !isSwitchingSource)
+                try
                 {
-                    Caption.DisplayTranslatedCaption = "[WARNING] LiveCaptions was unexpectedly closed, restarting...";
-                    Window = LiveCaptionsHandler.LaunchLiveCaptions();
-                    Caption.DisplayTranslatedCaption = "";
+                    // Check LiveCaptions.exe still alive
+                    if (Window == null && !Setting.Transcription.IsOpenAI && !isSwitchingSource)
+                    {
+                        Caption.DisplayTranslatedCaption = "[WARNING] LiveCaptions was unexpectedly closed, restarting...";
+                        Window = LiveCaptionsHandler.LaunchLiveCaptions();
+                        Caption.DisplayTranslatedCaption = "";
+                    }
+
+                    // Translate
+                    if (pendingTextQueue.TryDequeue(out var pending))
+                    {
+                        var originalSnapshot = pending.Text;
+                        if (string.IsNullOrWhiteSpace(originalSnapshot))
+                            continue;
+
+                        if (LogOnlyFlag)
+                        {
+                            // Sentences from OpenAI speech recognition are final, never revisions of the previous one.
+                            bool isOverwrite = !Setting.Transcription.IsOpenAI && await IsOverwrite(originalSnapshot);
+                            await LogOnly(originalSnapshot, isOverwrite);
+                        }
+                        else if (pending.KeepOriginal)
+                        {
+                            // Goes through the queue anyway so that it stays in order with the lines around it.
+                            bool isChoke = Array.IndexOf(TextUtil.PUNC_EOS, originalSnapshot[^1]) != -1;
+                            translationTaskQueue.Enqueue(token => Task.FromResult((originalSnapshot, isChoke)), originalSnapshot);
+                        }
+                        else
+                        {
+                            translationTaskQueue.Enqueue(token => Task.Run(
+                                () => Translate(originalSnapshot, token), token), originalSnapshot);
+                        }
+                    }
                 }
-
-                // Translate
-                if (pendingTextQueue.TryDequeue(out var originalSnapshot))
+                catch (Exception ex)
                 {
-
-                    if (LogOnlyFlag)
-                    {
-                        // Sentences from OpenAI speech recognition are final, never revisions of the previous one.
-                        bool isOverwrite = !Setting.Transcription.IsOpenAI && await IsOverwrite(originalSnapshot);
-                        await LogOnly(originalSnapshot, isOverwrite);
-                    }
-                    else
-                    {
-                        translationTaskQueue.Enqueue(token => Task.Run(
-                            () => Translate(originalSnapshot, token), token), originalSnapshot);
-                    }
+                    ShowNotice($"[ERROR] Translation loop error: {ex.Message}");
                 }
 
                 Thread.Sleep(40);
@@ -372,8 +410,9 @@ namespace LiveCaptionsTranslator
                     }
                 }
 
-                // If the original sentence is a complete sentence, choke for better visual experience.
-                if (isChoke)
+                // In LiveCaptions mode, choke briefly after a complete sentence for visual stability.
+                // In OpenAI mode, each line is already final so display it without artificial lag.
+                if (isChoke && !Setting.Transcription.IsOpenAI)
                     Thread.Sleep(720);
                 Thread.Sleep(40);
             }
@@ -382,7 +421,7 @@ namespace LiveCaptionsTranslator
         public static async Task<(string, bool)> Translate(string text, CancellationToken token = default)
         {
             string translatedText;
-            bool isChoke = Array.IndexOf(TextUtil.PUNC_EOS, text[^1]) != -1;
+            bool isChoke = text.Length > 0 && Array.IndexOf(TextUtil.PUNC_EOS, text[^1]) != -1;
 
             try
             {
@@ -437,6 +476,16 @@ namespace LiveCaptionsTranslator
                 if (isOverwrite)
                     await SQLiteHistoryLogger.DeleteLastTranslation(token);
                 await SQLiteHistoryLogger.LogTranslation(originalText, translatedText, targetLanguage, apiName);
+                var now = DateTime.Now;
+                lastSessionTranslation = new TranslationHistoryEntry
+                {
+                    Timestamp = now.ToString("yyyy-MM-dd HH:mm"),
+                    TimestampFull = now.ToString("yyyy-MM-dd HH:mm:ss"),
+                    SourceText = originalText,
+                    TranslatedText = translatedText,
+                    TargetLanguage = targetLanguage,
+                    ApiUsed = apiName
+                };
                 TranslationLogged?.Invoke();
             }
             catch (OperationCanceledException)
@@ -469,23 +518,26 @@ namespace LiveCaptionsTranslator
             }
         }
 
-        public static async Task AddContexts(CancellationToken token = default)
+        public static Task AddContexts(CancellationToken token = default)
         {
-            var lastLog = await SQLiteHistoryLogger.LoadLastTranslation(token);
+            var lastLog = lastSessionTranslation;
             if (lastLog == null)
-                return;
+                return Task.CompletedTask;
 
             if (Caption?.Contexts.Count >= Caption.MAX_CONTEXTS)
-                Caption.Contexts.Dequeue();
+                Caption.Contexts.TryDequeue(out _);
             Caption?.Contexts.Enqueue(lastLog);
 
             Caption?.OnPropertyChanged("DisplayLogCards");
             Caption?.OnPropertyChanged("DisplayPreviousTranslations");
             Caption?.OnPropertyChanged("OverlayPreviousTranslation");
+            return Task.CompletedTask;
         }
 
         public static void ClearContexts()
         {
+            lastSessionTranslation = null;
+            translationTaskQueue.Clear();
             Caption?.Contexts.Clear();
             lock (recentTranscripts)
                 recentTranscripts.Clear();

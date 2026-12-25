@@ -22,7 +22,7 @@ namespace LiveCaptionsTranslator.models
         public string OriginalCaption { get; set; } = string.Empty;
         public string TranslatedCaption { get; set; } = string.Empty;
 
-        public Queue<TranslationHistoryEntry> Contexts { get; } = new(MAX_CONTEXTS);
+        public System.Collections.Concurrent.ConcurrentQueue<TranslationHistoryEntry> Contexts { get; } = new();
 
         public IEnumerable<TranslationHistoryEntry> AwareContexts => GetPreviousContexts(Translator.Setting.NumContexts);
         public string AwareContextsCaption => GetPreviousText(Translator.Setting.NumContexts, TextType.Caption);
@@ -119,12 +119,12 @@ namespace LiveCaptionsTranslator.models
             if (count <= 0 || Contexts.Count == 0)
                 return string.Empty;
 
-            var prev = Contexts
+            var prev = Contexts.ToArray()
                 .Reverse().Take(count).Reverse()
                 .Select(entry => entry == null || string.CompareOrdinal(entry.TranslatedText, "N/A") == 0 ||
                                  entry.TranslatedText.Contains("[ERROR]") || entry.TranslatedText.Contains("[WARNING]") ?
                     "" : (textType == TextType.Caption ? entry.SourceText : entry.TranslatedText))
-                .Aggregate((accu, cur) =>
+                .Aggregate(string.Empty, (accu, cur) =>
                 {
                     if (!string.IsNullOrEmpty(accu))
                     {
@@ -151,7 +151,7 @@ namespace LiveCaptionsTranslator.models
             if (count <= 0 || Contexts.Count == 0)
                 return [];
 
-            return Contexts
+            return Contexts.ToArray()
                 .Reverse().Take(count).Reverse()
                 .Where(entry => entry != null && string.CompareOrdinal(entry.TranslatedText, "N/A") != 0 &&
                                 !entry.TranslatedText.Contains("[ERROR]") &&

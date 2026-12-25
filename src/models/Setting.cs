@@ -12,6 +12,7 @@ namespace LiveCaptionsTranslator.models
     public class Setting : INotifyPropertyChanged
     {
         public static readonly string FILENAME = "setting.json";
+        private static readonly object saveLock = new();
 
         public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -20,6 +21,7 @@ namespace LiveCaptionsTranslator.models
         private int numContexts = 2;
         private int displaySentences = 1;
         private bool contextAware = false;
+        private bool vrChatContext = true;
         private bool creditFallback = true;
 
         private string apiName;
@@ -75,7 +77,18 @@ namespace LiveCaptionsTranslator.models
             }
         }
 
-        // When the OpenAI API credit runs out, keep going with ChatGPT plan / Google and Windows LiveCaptions.
+        // Adds VRChat-specific hints without replacing the user's prompts or glossary.
+        public bool VrChatContext
+        {
+            get => vrChatContext;
+            set
+            {
+                vrChatContext = value;
+                OnPropertyChanged("VrChatContext");
+            }
+        }
+
+        // When the OpenAI API credit runs out, keep going with Google and Windows LiveCaptions.
         public bool CreditFallback
         {
             get => creditFallback;
@@ -234,7 +247,6 @@ namespace LiveCaptionsTranslator.models
                 { "Ollama", [new OllamaConfig()] },
                 { "OpenAI", [new OpenAIConfig()] },
                 { "GPT", [new GPTConfig()] },
-                { "ChatGPT", [new ChatGPTConfig()] },
                 { "LMStudio", [new LMStudioConfig()] },
                 { "OpenRouter", [new OpenRouterConfig()] },
                 { "DeepL", [new DeepLConfig()] },
@@ -250,7 +262,6 @@ namespace LiveCaptionsTranslator.models
                 { "Ollama", 0 },
                 { "OpenAI", 0 },
                 { "GPT", 0 },
-                { "ChatGPT", 0 },
                 { "LMStudio", 0 },
                 { "OpenRouter", 0 },
                 { "DeepL", 0 },
@@ -271,7 +282,7 @@ namespace LiveCaptionsTranslator.models
             catch (JsonException)
             {
                 string backupPath = jsonPath + ".bak";
-                File.Move(jsonPath, backupPath);
+                File.Move(jsonPath, backupPath, overwrite: true);
                 return Load(jsonPath);
             }
         }
@@ -296,23 +307,41 @@ namespace LiveCaptionsTranslator.models
             else
                 setting = new Setting();
 
-            // Ensure all required API configs are present
+            // Remove obsolete API configs (e.g. removed engines in older setting.json files)
+            foreach (string obsoleteKey in setting.Configs.Keys
+                         .Where(k => !TranslateAPI.TRANSLATE_FUNCTIONS.ContainsKey(k)).ToList())
+                setting.Configs.Remove(obsoleteKey);
+            foreach (string obsoleteKey in setting.ConfigIndices.Keys
+                         .Where(k => !TranslateAPI.TRANSLATE_FUNCTIONS.ContainsKey(k)).ToList())
+                setting.ConfigIndices.Remove(obsoleteKey);
+
+            // Ensure all required API configs are present and non-empty
             foreach (string key in TranslateAPI.TRANSLATE_FUNCTIONS.Keys)
             {
-                if (setting.Configs.ContainsKey(key))
+                if (setting.Configs.TryGetValue(key, out var existing) && existing is { Count: > 0 })
                     continue;
                 var configType = Type.GetType($"LiveCaptionsTranslator.models.{key}Config");
                 if (configType != null && typeof(TranslateAPIConfig).IsAssignableFrom(configType))
-                    setting.Configs[key] = [(TranslateAPIConfig)Activator.CreateInstance(configType)];
+                    setting.Configs[key] = [(TranslateAPIConfig)Activator.CreateInstance(configType)!];
                 else
                     setting.Configs[key] = [new TranslateAPIConfig()];
             }
 
-            // Ensure ConfigIndices has all keys (for upgrades from older setting.json)
+            // Ensure ConfigIndices has all keys and valid bounds (for upgrades from older setting.json)
             foreach (string key in TranslateAPI.TRANSLATE_FUNCTIONS.Keys)
             {
-                if (!setting.ConfigIndices.ContainsKey(key))
+                int count = setting.Configs[key].Count;
+                if (!setting.ConfigIndices.TryGetValue(key, out int idx) || idx < 0 || idx >= count)
                     setting.ConfigIndices[key] = 0;
+            }
+
+            // Fallback cleanly if setting.json pointed to a removed API (e.g. ChatGPT)
+            if (string.IsNullOrWhiteSpace(setting.ApiName) ||
+                !TranslateAPI.TRANSLATE_FUNCTIONS.ContainsKey(setting.ApiName))
+            {
+                bool hasGptKey = !string.IsNullOrWhiteSpace((setting["GPT"] as GPTConfig)?.ApiKey) ||
+                                 !string.IsNullOrWhiteSpace(setting.Transcription?.ApiKey);
+                setting.ApiName = hasGptKey ? "GPT" : "Google";
             }
 
             return setting;
@@ -325,14 +354,19 @@ namespace LiveCaptionsTranslator.models
 
         public void Save(string jsonPath)
         {
-            using (FileStream fileStream = File.Open(jsonPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+            lock (saveLock)
             {
-                var options = new JsonSerializerOptions
+                string tempPath = jsonPath + ".tmp";
+                using (FileStream fileStream = File.Open(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
-                    WriteIndented = true,
-                    Converters = { new ConfigDictConverter() }
-                };
-                JsonSerializer.Serialize(fileStream, this, options);
+                    var options = new JsonSerializerOptions
+                    {
+                        WriteIndented = true,
+                        Converters = { new ConfigDictConverter() }
+                    };
+                    JsonSerializer.Serialize(fileStream, this, options);
+                }
+                File.Move(tempPath, jsonPath, overwrite: true);
             }
         }
 

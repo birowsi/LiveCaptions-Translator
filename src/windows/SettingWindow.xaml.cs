@@ -50,7 +50,6 @@ namespace LiveCaptionsTranslator
                 SwitchConfig(apiName, Translator.Setting.ConfigIndices[apiName]);
             }
 
-            InitializeChatGPT();
             InitializeTranscriptionAndUsage();
         }
 
@@ -78,8 +77,17 @@ namespace LiveCaptionsTranslator
             // Apply a new model right away instead of waiting for the next restart.
             TranscriptionModelBox.SelectionChanged += (sender, args) => OpenAITranscriber.Restart();
             TranscriptionDelayBox.SelectionChanged += (sender, args) => OpenAITranscriber.Restart();
+
             GPTModelComboBox.ItemsSource = GPTConfig.SuggestedModels;
-            GPTReasoningEffortBox.ItemsSource = ChatGPTConfig.ReasoningEfforts;
+            GPTReasoningEffortBox.ItemsSource = GPTConfig.ReasoningEfforts;
+            if (Translator.Setting["GPT"] is GPTConfig gptConfig)
+            {
+                if (!GPTConfig.ReasoningEfforts.Contains(gptConfig.ReasoningEffort))
+                    gptConfig.ReasoningEffort = "none";
+                GPTModelComboBox.Text = gptConfig.ModelName;
+                GPTReasoningEffortBox.SelectedItem = gptConfig.ReasoningEffort;
+            }
+
             StartingBalanceBox.Value = UsageTracker.StartingBalance;
 
             Action onStatusChanged = () => Dispatcher.BeginInvoke(new Action(UpdateTranscriptionStatus));
@@ -87,17 +95,26 @@ namespace LiveCaptionsTranslator
             OpenAITranscriber.StatusChanged += onStatusChanged;
             UsageTracker.Changed += onUsageChanged;
             ApiCreditGuard.Changed += onUsageChanged;
-            ChatGPTAuth.StateChanged += onUsageChanged;
             Closed += (sender, args) =>
             {
                 OpenAITranscriber.StatusChanged -= onStatusChanged;
                 UsageTracker.Changed -= onUsageChanged;
                 ApiCreditGuard.Changed -= onUsageChanged;
-                ChatGPTAuth.StateChanged -= onUsageChanged;
             };
 
             UpdateTranscriptionStatus();
             UpdateUsage();
+        }
+
+        private void ContextCount_ValueChanged(object sender, NumberBoxValueChangedEventArgs args)
+        {
+            if (Translator.Setting != null && Translator.Setting.DisplaySentences > Translator.Setting.NumContexts)
+            {
+                Translator.Setting.DisplaySentences = Translator.Setting.NumContexts;
+                Translator.Caption?.OnPropertyChanged("DisplayLogCards");
+                Translator.Caption?.OnPropertyChanged("DisplayPreviousTranslations");
+                Translator.Caption?.OnPropertyChanged("OverlayPreviousTranslation");
+            }
         }
 
         private void UpdateTranscriptionStatus()
@@ -121,11 +138,13 @@ namespace LiveCaptionsTranslator
                 $"{usage.InputTokens:N0} input tokens of which {usage.CachedInputTokens:N0} cached, {usage.OutputTokens:N0} output tokens)" +
                 (usage.HasUnpricedUsage ? "\nSome usage was from a model with an unknown price and is not included." : "");
 
-            string chatgpt = ChatGPTAuth.IsPlanUsageEnabled ? "signed in" : "not signed in, Google will be used";
             CreditRouteText.Text = ApiCreditGuard.IsApiCreditExhausted
                 ? $"API credit used up. Translating with: {ApiCreditGuard.TranslationRoute}. " +
                   "After topping up, set the balance or reset the counter to use the API again."
-                : $"Translating with: {ApiCreditGuard.TranslationRoute}. ChatGPT fallback: {chatgpt}.";
+                : $"Translating with: {ApiCreditGuard.TranslationRoute}. " +
+                  (ApiCreditGuard.IsEnabled
+                      ? "Fallback when credit runs out: Google & Windows LiveCaptions."
+                      : "Credit fallback is off.");
         }
 
         private void TranscriptionSourceBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -149,17 +168,26 @@ namespace LiveCaptionsTranslator
         private void AudioAppBox_DropDownOpened(object sender, EventArgs e)
         {
             string current = AudioAppBox.Text;
-            var names = System.Diagnostics.Process.GetProcesses()
-                .Where(p =>
+            var processes = Process.GetProcesses();
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (var p in processes)
                 {
-                    try { return p.MainWindowHandle != IntPtr.Zero && p.Id != Environment.ProcessId; }
-                    catch (InvalidOperationException) { return false; }
-                })
-                .Select(p => p.ProcessName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            AudioAppBox.ItemsSource = names;
+                    try
+                    {
+                        if (p.Id != Environment.ProcessId && p.MainWindowHandle != IntPtr.Zero)
+                            names.Add(p.ProcessName);
+                    }
+                    catch (Exception) { }
+                }
+            }
+            finally
+            {
+                foreach (var p in processes)
+                    p.Dispose();
+            }
+            AudioAppBox.ItemsSource = names.OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ToList();
             AudioAppBox.Text = current;
         }
 
@@ -207,170 +235,38 @@ namespace LiveCaptionsTranslator
             }
         }
 
-        private void InitializeChatGPT()
+        private async void GPTLoadModelsButton_Click(object sender, RoutedEventArgs e)
         {
-            ChatGPTReasoningEffortBox.ItemsSource = ChatGPTConfig.ReasoningEfforts;
-            var config = Translator.Setting["ChatGPT"] as ChatGPTConfig;
-            if (config != null && !ChatGPTConfig.ReasoningEfforts.Contains(config.ReasoningEffort))
-                config.ReasoningEffort = ChatGPTConfig.DEFAULT_REASONING_EFFORT;
+            var (apiKey, keyError) = TranslateAPI.ResolveOpenAIApiKey();
+            if (apiKey == null)
+            {
+                System.Windows.MessageBox.Show(this, keyError, "Load Models",
+                    System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+                return;
+            }
 
-            Action onStateChanged = () => Dispatcher.BeginInvoke(new Action(UpdateChatGPTState));
-            ChatGPTAuth.StateChanged += onStateChanged;
-            Closed += (sender, args) => ChatGPTAuth.StateChanged -= onStateChanged;
-
-            UpdateChatGPTState();
-            if (ChatGPTAuth.IsPlanUsageEnabled)
-                _ = LoadChatGPTModels(showResult: false);
-        }
-
-        private void UpdateChatGPTState()
-        {
-            bool isSigningIn = ChatGPTAuth.IsSigningIn;
-            bool isSignedIn = ChatGPTAuth.IsSignedIn;
-            bool isPlanUsageEnabled = ChatGPTAuth.IsPlanUsageEnabled;
-            string account = string.IsNullOrEmpty(ChatGPTAuth.Email) ? "your ChatGPT account" : ChatGPTAuth.Email;
-
-            ChatGPTSignInButton.IsEnabled = !isSigningIn;
-            ChatGPTSignInButton.Visibility = isPlanUsageEnabled ? Visibility.Collapsed : Visibility.Visible;
-            ChatGPTSignInButton.Content = isSignedIn ? "Enable plan usage" : "Continue with ChatGPT";
-            ChatGPTCancelButton.Visibility = isSigningIn ? Visibility.Visible : Visibility.Collapsed;
-            ChatGPTSignOutButton.Visibility = isSignedIn && !isSigningIn ? Visibility.Visible : Visibility.Collapsed;
-            ChatGPTSwitchAccountButton.Visibility = !isSigningIn && (isSignedIn || ChatGPTAuth.HasSavedRegistration)
-                ? Visibility.Visible : Visibility.Collapsed;
-            ChatGPTLoadModelsButton.IsEnabled = isPlanUsageEnabled;
-
-            if (isSigningIn)
-                ChatGPTStatusText.Text = "Waiting for you to finish signing in in your browser... " +
-                                         "If the browser shows an error instead, click Cancel.";
-            else if (isPlanUsageEnabled)
-                ChatGPTStatusText.Text = $"Signed in as {account}.";
-            else if (isSignedIn)
-                ChatGPTStatusText.Text = $"Signed in as {account}, but ChatGPT plan usage is not enabled. " +
-                                         "Click \"Enable plan usage\" to allow this app to use your plan.";
-            else
-                ChatGPTStatusText.Text = "Not signed in.";
-
-            ChatGPTPlanUsageText.Text = isPlanUsageEnabled
-                ? "Using ChatGPT plan. "
-                : "Review your ChatGPT plan usage and this app's limit in ChatGPT settings. ";
-        }
-
-        private async void ChatGPTSignInButton_Click(object sender, RoutedEventArgs e)
-        {
-            // Signed in without plan usage: ask for consent again with the full scope set.
-            bool forceConsent = ChatGPTAuth.IsSignedIn && !ChatGPTAuth.IsPlanUsageEnabled;
-            await SignInChatGPT(newAccount: false, forceConsent);
-        }
-
-        private async void ChatGPTSwitchAccountButton_Click(object sender, RoutedEventArgs e)
-        {
-            await SignInChatGPT(newAccount: true, forceConsent: false);
-        }
-
-        private async Task SignInChatGPT(bool newAccount, bool forceConsent)
-        {
+            GPTLoadModelsButton.IsEnabled = false;
             try
             {
-                bool isFirstPlanUsage = await ChatGPTAuth.SignInAsync(newAccount, forceConsent);
-                Activate();
-                if (isFirstPlanUsage)
-                    System.Windows.MessageBox.Show(this,
-                        "Translations in LiveCaptions Translator will use your ChatGPT plan.\n\n" +
-                        "You can review usage and set this app's limit in ChatGPT settings → Usage.",
-                        "You're using your ChatGPT plan", System.Windows.MessageBoxButton.OK,
-                        System.Windows.MessageBoxImage.Information);
-                if (ChatGPTAuth.IsPlanUsageEnabled)
-                    await LoadChatGPTModels(showResult: false);
+                string current = (Translator.Setting["GPT"] as GPTConfig)?.ModelName ?? GPTConfig.DEFAULT_MODEL;
+                var models = await ModelsApiService.FetchOpenAIModelsAsync(apiKey);
+                GPTModelComboBox.ItemsSource = models;
+                GPTModelComboBox.Text = current;
+                System.Windows.MessageBox.Show(this, $"Loaded {models.Count} model(s).", "Load Models",
+                    System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
             }
-            catch (ChatGPTAuthException ex)
+            catch (Exception ex)
             {
-                Activate();
-                System.Windows.MessageBox.Show(this, ex.Message, "Sign in with ChatGPT",
+                System.Windows.MessageBox.Show(this, $"Unable to load models: {ex.Message}", "Load Models",
                     System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
             }
-            catch (Exception ex)
-            {
-                Activate();
-                System.Windows.MessageBox.Show(this, $"Sign-in failed: {ex.Message}", "Sign in with ChatGPT",
-                    System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
-            }
-        }
-
-        private void ChatGPTCancelButton_Click(object sender, RoutedEventArgs e)
-        {
-            ChatGPTAuth.CancelSignIn();
-        }
-
-        private async void ChatGPTSignOutButton_Click(object sender, RoutedEventArgs e)
-        {
-            ChatGPTSignOutButton.IsEnabled = false;
-            try
-            {
-                bool isRevoked = await ChatGPTAuth.SignOutAsync();
-                ChatGPTModelComboBox.ItemsSource = null;
-                if (!isRevoked)
-                    System.Windows.MessageBox.Show(this,
-                        "Signed out on this PC, but the session could not be revoked on the server.\n" +
-                        "You can disconnect this app in ChatGPT settings.",
-                        "Sign out", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
-            }
             finally
             {
-                ChatGPTSignOutButton.IsEnabled = true;
+                GPTLoadModelsButton.IsEnabled = true;
             }
         }
 
-        private async void ChatGPTLoadModelsButton_Click(object sender, RoutedEventArgs e)
-        {
-            await LoadChatGPTModels(showResult: true);
-        }
-
-        private async Task LoadChatGPTModels(bool showResult)
-        {
-            ChatGPTLoadModelsButton.IsEnabled = false;
-            try
-            {
-                var models = await ModelsApiService.FetchChatGPTModelsAsync();
-                ChatGPTModelComboBox.ItemsSource = models;
-
-                var config = Translator.Setting["ChatGPT"] as ChatGPTConfig;
-                if (config != null && string.IsNullOrWhiteSpace(config.ModelName) && models.Count > 0)
-                    config.ModelName = models[0].Id;
-                ChatGPTModelComboBox.Text = config?.ModelName ?? "";
-
-                if (showResult)
-                    System.Windows.MessageBox.Show(this,
-                        models.Count > 0 ? $"Loaded {models.Count} model(s)." : "No models are available for this account.",
-                        "Load Models", System.Windows.MessageBoxButton.OK,
-                        models.Count > 0 ? System.Windows.MessageBoxImage.Information : System.Windows.MessageBoxImage.Warning);
-            }
-            catch (Exception ex)
-            {
-                if (showResult)
-                    System.Windows.MessageBox.Show(this, $"Unable to load models: {ex.Message}", "Load Models",
-                        System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
-            }
-            finally
-            {
-                ChatGPTLoadModelsButton.IsEnabled = ChatGPTAuth.IsPlanUsageEnabled;
-            }
-        }
-
-        private void ChatGPTModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (e.AddedItems.Count > 0 && e.AddedItems[0] is ModelsApiService.ModelInfo mi)
-            {
-                var config = Translator.Setting["ChatGPT"] as ChatGPTConfig;
-                if (config != null)
-                {
-                    config.ModelName = mi.Id;
-                    if (sender is ComboBox cb)
-                        cb.Text = mi.Id;
-                }
-            }
-        }
-
-        private void ChatGPTManageUsage_RequestNavigate(object sender, RequestNavigateEventArgs e)
+        private void OpenLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
         {
             Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
             e.Handled = true;

@@ -27,7 +27,10 @@ namespace LiveCaptionsTranslator
             };
 
             TranslateAPIBox.ItemsSource = Translator.Setting?.Configs.Keys;
-            TranslateAPIBox.SelectedIndex = 0;
+            if (Translator.Setting != null && Translator.Setting.Configs.ContainsKey(Translator.Setting.ApiName))
+                TranslateAPIBox.SelectedItem = Translator.Setting.ApiName;
+            else
+                TranslateAPIBox.SelectedIndex = 0;
 
             LoadAPISetting();
         }

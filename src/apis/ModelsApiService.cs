@@ -1,5 +1,8 @@
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using LiveCaptionsTranslator.models;
 using LiveCaptionsTranslator.utils;
 
 namespace LiveCaptionsTranslator.apis
@@ -70,43 +73,70 @@ namespace LiveCaptionsTranslator.apis
         }
 
         /// <summary>
-        /// Lists the models available to the signed-in ChatGPT account, in server order.
+        /// Lists text/responses GPT models available to the given OpenAI API key, with suggested models first.
         /// Throws on failure so the caller can show the reason.
         /// </summary>
-        public static async Task<List<ModelInfo>> FetchChatGPTModelsAsync(CancellationToken token = default)
+        public static async Task<List<string>> FetchOpenAIModelsAsync(string apiKey, CancellationToken token = default)
         {
-            string accessToken = await ChatGPTAuth.GetAccessTokenAsync(token);
-
             using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.openai.com/v1/models");
-            request.Headers.Authorization = ChatGPTAuth.BearerHeader(accessToken);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             using var response = await client.SendAsync(request, token);
             string json = await response.Content.ReadAsStringAsync(token);
             if (!response.IsSuccessStatusCode)
-            {
-                if ((int)response.StatusCode == 401)
-                    ChatGPTAuth.InvalidateAccessToken();
                 throw new HttpRequestException($"HTTP {(int)response.StatusCode}: {(json.Length > 200 ? json[..200] : json)}");
-            }
 
-            var result = new List<ModelInfo>();
+            var rawModels = new List<(string Id, long Created)>();
             using var doc = JsonDocument.Parse(json);
-            if (!doc.RootElement.TryGetProperty("models", out var modelsArray))
-                return result;
+            if (!doc.RootElement.TryGetProperty("data", out var dataArray) || dataArray.ValueKind != JsonValueKind.Array)
+                return new List<string>(GPTConfig.SuggestedModels);
 
-            foreach (var model in modelsArray.EnumerateArray())
+            string[] excludedTokens =
+            [
+                "transcribe", "realtime", "live", "audio", "tts", "whisper",
+                "image", "embedding", "moderation", "instruct", "search",
+                "diarize", "sora", "babbage", "davinci"
+            ];
+
+            foreach (var model in dataArray.EnumerateArray())
             {
-                string visibility = model.TryGetProperty("visibility", out var visProp) ? visProp.GetString() : null;
-                if (visibility != "list")
+                string? id = model.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+                if (string.IsNullOrWhiteSpace(id))
+                    continue;
+                if (!id.StartsWith("gpt-", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (excludedTokens.Any(tok => id.Contains(tok, StringComparison.OrdinalIgnoreCase)))
                     continue;
 
-                string slug = model.TryGetProperty("slug", out var slugProp) ? slugProp.GetString() : null;
-                if (string.IsNullOrEmpty(slug))
-                    continue;
-
-                string displayName = model.TryGetProperty("display_name", out var dnProp) ? dnProp.GetString() : slug;
-                result.Add(new ModelInfo { Id = slug, DisplayName = displayName ?? slug });
+                long created = model.TryGetProperty("created", out var createdProp) && createdProp.ValueKind == JsonValueKind.Number
+                    ? createdProp.GetInt64() : 0;
+                rawModels.Add((id, created));
             }
-            return result;
+
+            var idSet = new HashSet<string>(rawModels.Select(m => m.Id), StringComparer.OrdinalIgnoreCase);
+            var filtered = rawModels
+                .Where(m =>
+                {
+                    // Skip dated snapshots (e.g. `gpt-6-luna-2026-05-18`) when the base alias exists.
+                    var match = Regex.Match(m.Id, @"^(.+)-\d{4}-\d{2}-\d{2}$");
+                    return !match.Success || !idSet.Contains(match.Groups[1].Value);
+                })
+                .OrderByDescending(m => m.Created)
+                .ThenBy(m => m.Id, StringComparer.OrdinalIgnoreCase)
+                .Select(m => m.Id)
+                .ToList();
+
+            var ordered = new List<string>();
+            foreach (var suggested in GPTConfig.SuggestedModels)
+            {
+                if (idSet.Contains(suggested))
+                    ordered.Add(suggested);
+            }
+            foreach (var id in filtered)
+            {
+                if (!ordered.Contains(id, StringComparer.OrdinalIgnoreCase))
+                    ordered.Add(id);
+            }
+            return ordered.Count > 0 ? ordered : new List<string>(GPTConfig.SuggestedModels);
         }
 
         public class ModelInfo

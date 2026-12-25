@@ -23,11 +23,26 @@
             {
                 tasks.Add(newTranslationTask);
             }
-            // Run `OnTaskCompleted` in a new thread.
-            newTranslationTask.Task.ContinueWith(
+            // Run `OnTaskCompleted` even on fault/cancel so OpenAI mode never stalls behind a failed head task.
+            _ = newTranslationTask.Task.ContinueWith(
                 task => OnTaskCompleted(newTranslationTask),
-                TaskContinuationOptions.OnlyOnRanToCompletion
+                TaskScheduler.Default
             );
+        }
+
+        public void Clear()
+        {
+            List<TranslationTask> pending;
+            lock (_lock)
+            {
+                pending = [.. tasks];
+                tasks.Clear();
+            }
+            foreach (var task in pending)
+            {
+                try { task.CTS.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
         }
 
         private async Task OnTaskCompleted(TranslationTask translationTask)
@@ -41,17 +56,38 @@
                 return;
             }
 
+            if (!translationTask.Task.IsCompletedSuccessfully)
+            {
+                lock (_lock)
+                    tasks.Remove(translationTask);
+                translationTask.CTS.Dispose();
+                return;
+            }
+
+            List<TranslationTask> superseded = [];
             lock (_lock)
             {
                 var index = tasks.IndexOf(translationTask);
+                if (index < 0)
+                {
+                    translationTask.CTS.Dispose();
+                    return;
+                }
                 for (int i = 0; i < index; i++)
-                    tasks[i].CTS.Cancel();
+                    superseded.Add(tasks[i]);
                 for (int i = index; i >= 0; i--)
                     tasks.RemoveAt(i);
             }
 
+            foreach (var oldTask in superseded)
+            {
+                try { oldTask.CTS.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+
             output = translationTask.Task.Result;
             var translatedText = output.Item1;
+            translationTask.CTS.Dispose();
 
             // Log after translation.
             bool isOverwrite = await Translator.IsOverwrite(translationTask.OriginalText);
@@ -70,8 +106,15 @@
                     TranslationTask head;
                     lock (_lock)
                     {
-                        // Wait for earlier sentences; tasks canceled by a source switch are skipped.
-                        tasks.RemoveAll(task => task.Task.IsCanceled || task.Task.IsFaulted);
+                        // Wait for earlier sentences; tasks canceled or faulted are skipped and cleaned up.
+                        for (int i = tasks.Count - 1; i >= 0; i--)
+                        {
+                            if (tasks[i].Task.IsCanceled || tasks[i].Task.IsFaulted)
+                            {
+                                tasks[i].CTS.Dispose();
+                                tasks.RemoveAt(i);
+                            }
+                        }
                         if (tasks.Count == 0 || !tasks[0].Task.IsCompletedSuccessfully)
                             return;
                         head = tasks[0];
@@ -79,6 +122,7 @@
                     }
 
                     output = head.Task.Result;
+                    head.CTS.Dispose();
                     // Same order as below: the previous line becomes context, then this line is logged.
                     await Translator.AddContexts();
                     await Translator.Log(head.OriginalText, output.translatedText);

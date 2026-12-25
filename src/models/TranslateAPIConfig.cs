@@ -161,52 +161,54 @@ namespace LiveCaptionsTranslator.models
         }
     }
 
-    public class ChatGPTConfig : TranslateAPIConfig
-    {
-        /*
-         * Uses the signed-in user's ChatGPT plan through the Responses API (see `ChatGPTAuth`).
-         * `temperature` is not supported on this route, so this config does not inherit `BaseLLMConfig`.
-         */
-        public const string DEFAULT_REASONING_EFFORT = "default";
-
-        [JsonIgnore]
-        public static List<string> ReasoningEfforts =>
-            [DEFAULT_REASONING_EFFORT, "none", "minimal", "low", "medium", "high"];
-
-        private string modelName = "";
-        private string reasoningEffort = DEFAULT_REASONING_EFFORT;
-
-        public string ModelName
-        {
-            get => modelName;
-            set
-            {
-                modelName = value;
-                OnPropertyChanged("ModelName");
-            }
-        }
-        public string ReasoningEffort
-        {
-            get => reasoningEffort;
-            set
-            {
-                reasoningEffort = value;
-                OnPropertyChanged("ReasoningEffort");
-            }
-        }
-    }
-
     public class GPTConfig : TranslateAPIConfig
     {
         /*
          * OpenAI Responses API with an API key (pay-as-you-go credit).
          * The defaults favor the lowest cost: a small model without reasoning.
          */
+        public const string DEFAULT_MODEL = "gpt-6-luna";
+        public const string DEFAULT_REASONING_EFFORT = "default";
+
         [JsonIgnore]
-        public static List<string> SuggestedModels => ["gpt-6-luna", "gpt-5.6-luna", "gpt-5-nano", "gpt-4.1-nano", "gpt-4.1-mini"];
+        public static List<string> SuggestedModels =>
+            ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-5.6-luna"];
+
+        [JsonIgnore]
+        public static List<string> ReasoningEfforts =>
+            [DEFAULT_REASONING_EFFORT, "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+        public static bool IsNonReasoningModel(string model)
+        {
+            return model.StartsWith("gpt-4.", StringComparison.OrdinalIgnoreCase) ||
+                   model.StartsWith("gpt-4o", StringComparison.OrdinalIgnoreCase) ||
+                   model.StartsWith("gpt-4-", StringComparison.OrdinalIgnoreCase) ||
+                   model.Equals("gpt-4", StringComparison.OrdinalIgnoreCase) ||
+                   model.StartsWith("gpt-3.5", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Returns null when the `reasoning` parameter should be omitted.
+        public static string? ResolveReasoningEffort(string model, string? requestedEffort)
+        {
+            if (string.IsNullOrWhiteSpace(requestedEffort) || requestedEffort == DEFAULT_REASONING_EFFORT)
+                return null;
+            if (IsNonReasoningModel(model))
+                return null;
+
+            // Sol, Astra, and o-series models reject `none` / `minimal` with HTTP 400.
+            bool rejectsNone = model.Contains("-sol", StringComparison.OrdinalIgnoreCase) ||
+                               model.Contains("-astra", StringComparison.OrdinalIgnoreCase) ||
+                               model.StartsWith("o1", StringComparison.OrdinalIgnoreCase) ||
+                               model.StartsWith("o3", StringComparison.OrdinalIgnoreCase) ||
+                               model.StartsWith("o4", StringComparison.OrdinalIgnoreCase);
+            if (rejectsNone && requestedEffort is "none" or "minimal")
+                return "low";
+
+            return requestedEffort;
+        }
 
         private string apiKey = "";
-        private string modelName = "gpt-6-luna";
+        private string modelName = DEFAULT_MODEL;
         private string reasoningEffort = "none";
 
         public string ApiKey

@@ -19,7 +19,7 @@ namespace LiveCaptionsTranslator.models
         [JsonIgnore]
         public static List<string> Models => [MODEL_TRANSCRIBE, MODEL_LIVE_TRANSCRIBE];
         [JsonIgnore]
-        public static List<string> Delays => ["minimal", "low", "medium", "high"];
+        public static List<string> Delays => ["minimal", "low", "medium", "high", "xhigh"];
 
         // Transcribes each finished line; cheapest ($0.0045/min).
         public const string MODEL_TRANSCRIBE = "gpt-transcribe";
@@ -68,7 +68,7 @@ namespace LiveCaptionsTranslator.models
                 OnPropertyChanged("Model");
             }
         }
-        // ISO 639-1 code of the spoken language, e.g. `ja`. Empty for auto-detection.
+        // Expected spoken languages, e.g. `ja` or `ja, en, zh` (ISO 639-1). Empty for auto-detection.
         public string Language
         {
             get => language;
@@ -166,6 +166,15 @@ namespace LiveCaptionsTranslator.models
                     continue;
                 yield return (parts[0], parts.Length > 1 && parts[1].Length > 0 ? parts[1] : null);
             }
+        }
+
+        public List<string> GetLanguageList()
+        {
+            return language
+                .Split([',', ' ', ';', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(code => code.Replace('_', '-').ToLowerInvariant())
+                .Distinct()
+                .ToList();
         }
 
         public List<string> GetKeywordList()

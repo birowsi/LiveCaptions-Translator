@@ -26,8 +26,8 @@ namespace LiveCaptionsTranslator.apis
         private const int SAMPLES_PER_CHUNK = LoopbackAudioCapture.SAMPLE_RATE * CHUNK_MS / 1000;
         // Below this peak amplitude a chunk counts as silence (about -56 dBFS).
         private const short SILENCE_PEAK = 50;
-        // Keep sending silence this long after sound stops so that server VAD can end the turn.
-        private static readonly TimeSpan SILENCE_TAIL = TimeSpan.FromSeconds(2);
+        // Minimum extra silence kept after sound stops so server VAD can end the turn.
+        private const int MIN_SILENCE_TAIL_MS = 2000;
         // Above this RMS a chunk counts as voice for the live model's own line breaks (about -40 dBFS).
         private const double VOICE_RMS = 330;
         // Sentence-final characters that let the live model end a line without waiting for a pause.
@@ -44,6 +44,7 @@ namespace LiveCaptionsTranslator.apis
 
         private static readonly object stateLock = new();
         private static CancellationTokenSource? runCTS = null;
+        private static long currentRunId = 0;
 
         public static event Action? StatusChanged;
 
@@ -56,9 +57,11 @@ namespace LiveCaptionsTranslator.apis
             {
                 if (runCTS != null)
                     return;
+                long runId = Interlocked.Increment(ref currentRunId);
                 runCTS = new CancellationTokenSource();
                 var token = runCTS.Token;
-                Task.Run(() => RunAsync(token));
+                captureStatus = null;
+                Task.Run(() => RunAsync(runId, token));
             }
             StatusChanged?.Invoke();
         }
@@ -76,13 +79,18 @@ namespace LiveCaptionsTranslator.apis
 
         public static void Stop()
         {
+            CancellationTokenSource? ctsToCancel;
             lock (stateLock)
             {
                 if (runCTS == null)
                     return;
-                runCTS.Cancel();
+                Interlocked.Increment(ref currentRunId);
+                ctsToCancel = runCTS;
                 runCTS = null;
+                captureStatus = null;
             }
+            try { ctsToCancel.Cancel(); }
+            catch (ObjectDisposedException) { }
             SetStatus("Stopped");
         }
 
@@ -90,15 +98,19 @@ namespace LiveCaptionsTranslator.apis
         private static string sessionStatus = "Stopped";
         private static string? captureStatus = null;
 
-        private static void SetStatus(string status)
+        private static void SetStatus(string status, long? runId = null)
         {
+            if (runId.HasValue && runId.Value != Interlocked.Read(ref currentRunId))
+                return;
             sessionStatus = status;
             UpdateStatus();
         }
 
         // What the app-only capture is doing, e.g. waiting for the app to start.
-        private static void SetCaptureStatus(string? status)
+        private static void SetCaptureStatus(string? status, long? runId = null)
         {
+            if (runId.HasValue && runId.Value != Interlocked.Read(ref currentRunId))
+                return;
             captureStatus = status;
             UpdateStatus();
         }
@@ -109,23 +121,75 @@ namespace LiveCaptionsTranslator.apis
             StatusChanged?.Invoke();
         }
 
-        private static async Task RunAsync(CancellationToken token)
+        private static async Task RunAsync(long runId, CancellationToken token)
         {
             // Per run, so that a quick restart never shares audio with the previous run.
+            var captureLock = new object();
             IPcmAudioSource? capture = null;
             var audioQueue = new ConcurrentQueue<short[]>();
+            int captureRestarting = 0;
+
+            void TryStartCapture()
+            {
+                var next = StartCapture(runId, audioQueue, ex =>
+                {
+                    // System default output device changed/disconnected (e.g. VR headset audio switch).
+                    if (token.IsCancellationRequested || runId != Interlocked.Read(ref currentRunId))
+                        return;
+                    if (Interlocked.CompareExchange(ref captureRestarting, 1, 0) != 0)
+                        return;
+                    Task.Run(async () =>
+                    {
+                        try
+                        {
+                            SetCaptureStatus("Reconnecting audio...", runId);
+                            while (!token.IsCancellationRequested && runId == Interlocked.Read(ref currentRunId))
+                            {
+                                await Task.Delay(1500, token);
+                                try
+                                {
+                                    lock (captureLock)
+                                    {
+                                        if (token.IsCancellationRequested || runId != Interlocked.Read(ref currentRunId))
+                                            return;
+                                        StopCapture(capture);
+                                        capture = null;
+                                        TryStartCapture();
+                                    }
+                                    return;
+                                }
+                                catch (Exception restartEx)
+                                {
+                                    SetCaptureStatus($"Audio reconnect failed: {restartEx.Message}", runId);
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException) { }
+                        finally
+                        {
+                            Interlocked.Exchange(ref captureRestarting, 0);
+                        }
+                    });
+                });
+                capture = next;
+            }
+
             try
             {
-                capture = StartCapture(audioQueue);
+                lock (captureLock)
+                    TryStartCapture();
             }
             catch (Exception ex)
             {
-                SetStatus($"[ERROR] Cannot capture PC audio: {ex.Message}");
+                SetStatus($"[ERROR] Cannot capture PC audio: {ex.Message}", runId);
                 Translator.ShowNotice($"[ERROR] Cannot capture PC audio: {ex.Message}");
                 lock (stateLock)
                 {
                     if (runCTS?.Token == token)
+                    {
+                        runCTS.Dispose();
                         runCTS = null;
+                    }
                 }
                 return;
             }
@@ -138,7 +202,7 @@ namespace LiveCaptionsTranslator.apis
                     var (apiKey, keyError) = TranslateAPI.ResolveOpenAIApiKey();
                     if (apiKey == null)
                     {
-                        SetStatus($"[ERROR] {keyError}");
+                        SetStatus($"[ERROR] {keyError}", runId);
                         Translator.ShowNotice($"[ERROR] {keyError}");
                         await Task.Delay(TimeSpan.FromSeconds(5), token);
                         continue;
@@ -146,11 +210,11 @@ namespace LiveCaptionsTranslator.apis
 
                     if (ApiCreditGuard.IsEnabled && ApiCreditGuard.IsApiCreditExhausted)
                     {
-                        SwitchToLiveCaptionsForCredit();
+                        SwitchToLiveCaptionsForCredit(runId);
                         break;
                     }
 
-                    var result = await RunSessionAsync(apiKey, audioQueue, token);
+                    var result = await RunSessionAsync(runId, apiKey, audioQueue, token);
                     if (token.IsCancellationRequested)
                         break;
 
@@ -159,51 +223,61 @@ namespace LiveCaptionsTranslator.apis
                         ApiCreditGuard.MarkApiCreditExhausted();
                         if (ApiCreditGuard.IsEnabled)
                         {
-                            SwitchToLiveCaptionsForCredit();
+                            SwitchToLiveCaptionsForCredit(runId);
                             break;
                         }
                     }
 
                     if (result.IsFatal)
                     {
-                        SetStatus($"[ERROR] {result.Message}");
+                        SetStatus($"[ERROR] {result.Message}", runId);
                         Translator.ShowNotice($"[ERROR] Speech recognition stopped: {result.Message}");
                         break;
                     }
 
                     failures = result.WasConnected ? 0 : failures + 1;
                     var delay = TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Min(failures, 5))));
-                    SetStatus($"Reconnecting in {delay.TotalSeconds:0}s... ({result.Message})");
+                    SetStatus($"Reconnecting in {delay.TotalSeconds:0}s... ({result.Message})", runId);
                     await Task.Delay(delay, token);
                 }
             }
             catch (OperationCanceledException) { }
             finally
             {
-                StopCapture(capture);
+                lock (captureLock)
+                {
+                    StopCapture(capture);
+                    capture = null;
+                }
                 lock (stateLock)
                 {
                     if (runCTS?.Token == token)
+                    {
+                        runCTS.Dispose();
                         runCTS = null;
+                    }
                 }
                 StatusChanged?.Invoke();
             }
         }
 
-        private static IPcmAudioSource StartCapture(ConcurrentQueue<short[]> audioQueue)
+        private static IPcmAudioSource StartCapture(long runId, ConcurrentQueue<short[]> audioQueue,
+            Action<Exception?> onLoopbackStopped)
         {
             // One app only (e.g. the game), or everything the PC plays.
             string appName = Translator.Setting.Transcription.AudioApp;
             IPcmAudioSource capture;
             if (string.IsNullOrWhiteSpace(appName))
             {
-                SetCaptureStatus(null);
-                capture = new LoopbackAudioCapture();
+                SetCaptureStatus(null, runId);
+                var loopback = new LoopbackAudioCapture();
+                loopback.Stopped += onLoopbackStopped;
+                capture = loopback;
             }
             else
             {
                 var appCapture = new ProcessLoopbackCapture(appName);
-                appCapture.StatusChanged += SetCaptureStatus;
+                appCapture.StatusChanged += status => SetCaptureStatus(status, runId);
                 capture = appCapture;
             }
             capture.SamplesAvailable += samples => audioQueue.Enqueue(samples);
@@ -211,9 +285,9 @@ namespace LiveCaptionsTranslator.apis
             return capture;
         }
 
-        private static void SwitchToLiveCaptionsForCredit()
+        private static void SwitchToLiveCaptionsForCredit(long runId)
         {
-            SetStatus("OpenAI API credit is used up: switched to Windows LiveCaptions.");
+            SetStatus("OpenAI API credit is used up: switched to Windows LiveCaptions.", runId);
             Task.Run(Translator.SwitchToLiveCaptionsForCredit);
         }
 
@@ -231,8 +305,9 @@ namespace LiveCaptionsTranslator.apis
 
         private record SessionResult(bool IsFatal, bool WasConnected, string Message, bool IsCreditExhausted = false);
 
-        private class SessionState
+        private class SessionState : IDisposable
         {
+            public readonly SemaphoreSlim SendLock = new(1, 1);
             public string Model = "gpt-transcribe";
             public bool IsLive = false;
             public DateTime LastSoundTime = DateTime.MinValue;
@@ -250,22 +325,26 @@ namespace LiveCaptionsTranslator.apis
             // Committed items in order, to emit transcripts in speech order.
             public readonly List<string> CommittedItems = new();
             public readonly Dictionary<string, string> Completed = new();
+            // Language detected per line (gpt-transcribe only), e.g. `ko`.
+            public readonly Dictionary<string, string> DetectedLanguages = new();
             public readonly Dictionary<string, StringBuilder> Partials = new();
             public readonly Dictionary<string, DateTime> CommitTimes = new();
             public readonly Dictionary<string, double> SpeechStartMs = new();
             public readonly Dictionary<string, double> SpeechDurations = new();
             public string? FatalError = null;
             public bool IsCreditExhausted = false;
+
+            public void Dispose() => SendLock.Dispose();
         }
 
-        private static async Task<SessionResult> RunSessionAsync(string apiKey, ConcurrentQueue<short[]> audioQueue,
-            CancellationToken token)
+        private static async Task<SessionResult> RunSessionAsync(long runId, string apiKey,
+            ConcurrentQueue<short[]> audioQueue, CancellationToken token)
         {
             using var ws = new ClientWebSocket();
             ws.Options.SetRequestHeader("Authorization", $"Bearer {apiKey}");
             ws.Options.CollectHttpResponseDetails = true;
 
-            SetStatus("Connecting...");
+            SetStatus("Connecting...", runId);
             try
             {
                 using var connectCTS = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -283,13 +362,13 @@ namespace LiveCaptionsTranslator.apis
             }
 
             var settings = Translator.Setting.Transcription;
-            var state = new SessionState
+            using var state = new SessionState
             {
                 Model = string.IsNullOrWhiteSpace(settings.Model) ? TranscriptionSetting.MODEL_TRANSCRIBE : settings.Model,
                 IsLive = settings.IsLiveModel
             };
-            await SendJsonAsync(ws, CreateSessionUpdate(settings, state.Model), token);
-            SetStatus("Listening");
+            await SendJsonAsync(ws, state.SendLock, CreateSessionUpdate(settings, state.Model), token);
+            SetStatus("Listening", runId);
 
             using var sessionCTS = CancellationTokenSource.CreateLinkedTokenSource(token);
             audioQueue.Clear();
@@ -328,13 +407,21 @@ namespace LiveCaptionsTranslator.apis
         private static object CreateSessionUpdate(TranscriptionSetting settings, string model)
         {
             var transcription = new Dictionary<string, object> { { "model", model } };
-            if (!string.IsNullOrWhiteSpace(settings.Language))
-                transcription["languages"] = new[] { settings.Language.Trim().ToLowerInvariant() };
+            var languages = settings.GetLanguageList();
+            if (languages.Count > 0)
+                transcription["languages"] = languages;
             var keywords = settings.GetKeywordList();
             if (keywords.Count > 0)
                 transcription["keywords"] = keywords;
-            if (!string.IsNullOrWhiteSpace(settings.Prompt))
-                transcription["prompt"] = settings.Prompt.Trim();
+            string context = settings.Prompt?.Trim() ?? "";
+            if (Translator.Setting.VrChatContext && (languages.Count == 0 || languages.Contains("ja")))
+            {
+                const string vrChatContext = "Casual Japanese conversation in VRChat, with player names, " +
+                    "avatar and world names, gaming slang, short replies, and possible background game audio.";
+                context = string.IsNullOrEmpty(context) ? vrChatContext : context + "\n" + vrChatContext;
+            }
+            if (!string.IsNullOrWhiteSpace(context))
+                transcription["prompt"] = context;
             if (settings.IsLiveModel && !string.IsNullOrWhiteSpace(settings.Delay))
                 transcription["delay"] = settings.Delay;
 
@@ -388,8 +475,9 @@ namespace LiveCaptionsTranslator.apis
                 // Loopback delivers nothing while nothing plays; treat that gap as silence.
                 if (!hasAudio)
                 {
-                    int gap = (int)Math.Min((now - lastTick).TotalMilliseconds, 500) * LoopbackAudioCapture.SAMPLE_RATE / 1000;
-                    pending.AddRange(new short[gap]);
+                    int gap = (int)Math.Clamp((now - lastTick).TotalMilliseconds, 0, 500) * LoopbackAudioCapture.SAMPLE_RATE / 1000;
+                    if (gap > 0)
+                        pending.AddRange(new short[gap]);
                 }
                 lastTick = now;
 
@@ -408,12 +496,17 @@ namespace LiveCaptionsTranslator.apis
                 if (!isSilent)
                     state.LastSoundTime = now;
 
+                // Keep sending silence longer than `SilenceDurationMs` so server VAD always gets to commit the final turn.
+                var silenceTail = TimeSpan.FromMilliseconds(Math.Max(MIN_SILENCE_TAIL_MS,
+                    Math.Clamp(Translator.Setting.Transcription.SilenceDurationMs, 200, 3000) + 1000));
+
                 // Save credit: do not stream long stretches where nothing is playing.
-                if (!isSilent || now - state.LastSoundTime < SILENCE_TAIL)
+                if (!isSilent || now - state.LastSoundTime < silenceTail)
                 {
                     var bytes = new byte[pending.Count * 2];
                     Buffer.BlockCopy(pending.ToArray(), 0, bytes, 0, bytes.Length);
-                    await SendJsonAsync(ws, new { type = "input_audio_buffer.append", audio = Convert.ToBase64String(bytes) }, token);
+                    await SendJsonAsync(ws, state.SendLock,
+                        new { type = "input_audio_buffer.append", audio = Convert.ToBase64String(bytes) }, token);
                     lock (state)
                         state.SentSecondsSinceCommit += (double)pending.Count / LoopbackAudioCapture.SAMPLE_RATE;
                 }
@@ -438,11 +531,17 @@ namespace LiveCaptionsTranslator.apis
                 {
                     // Someone talking without a pause: cut the turn so the subtitle doesn't lag too far behind.
                     int maxTurn = Translator.Setting.Transcription.MaxTurnSeconds;
-                    if (state.IsSpeaking && maxTurn > 0 && now - state.TurnStartTime > TimeSpan.FromSeconds(maxTurn))
+                    bool shouldForceCommit = false;
+                    lock (state)
                     {
-                        state.TurnStartTime = now;
-                        await SendJsonAsync(ws, new { type = "input_audio_buffer.commit" }, token);
+                        if (state.IsSpeaking && maxTurn > 0 && now - state.TurnStartTime > TimeSpan.FromSeconds(maxTurn))
+                        {
+                            state.TurnStartTime = now;
+                            shouldForceCommit = true;
+                        }
                     }
+                    if (shouldForceCommit)
+                        await SendJsonAsync(ws, state.SendLock, new { type = "input_audio_buffer.commit" }, token);
                 }
 
                 lock (state)
@@ -474,7 +573,8 @@ namespace LiveCaptionsTranslator.apis
                     return;
 
                 string text = state.LiveText.ToString().TrimEnd();
-                bool isPause = now - state.LastVoiceTime >= TimeSpan.FromMilliseconds(Math.Clamp(settings.SilenceDurationMs, 200, 3000));
+                var lastActivity = state.LastVoiceTime > state.LastDeltaTime ? state.LastVoiceTime : state.LastDeltaTime;
+                bool isPause = now - lastActivity >= TimeSpan.FromMilliseconds(Math.Clamp(settings.SilenceDurationMs, 200, 3000));
                 bool isSentenceEnd = text.Length > 0 && LINE_END_CHARS.Contains(text[^1]) &&
                                      now - state.LastDeltaTime >= TimeSpan.FromMilliseconds(300);
                 bool isTooLong = settings.MaxTurnSeconds > 0 &&
@@ -490,7 +590,7 @@ namespace LiveCaptionsTranslator.apis
                 }
             }
             if (shouldCommit)
-                await SendJsonAsync(ws, new { type = "input_audio_buffer.commit" }, token);
+                await SendJsonAsync(ws, state.SendLock, new { type = "input_audio_buffer.commit" }, token);
         }
 
         private static async Task<string> ReceiveLoopAsync(ClientWebSocket ws, SessionState state, CancellationToken token)
@@ -560,14 +660,22 @@ namespace LiveCaptionsTranslator.apis
                 case "conversation.item.input_audio_transcription.delta":
                     if (itemId != null && root.TryGetProperty("delta", out var delta))
                     {
+                        string deltaText = delta.GetString() ?? "";
                         if (!state.Partials.TryGetValue(itemId, out var partial))
                             state.Partials[itemId] = partial = new StringBuilder();
-                        partial.Append(delta.GetString());
-                        if (!state.CommittedItems.Contains(itemId))
+                        partial.Append(deltaText);
+                        if (!state.CommittedItems.Contains(itemId) && deltaText.Length > 0)
                         {
                             // Text of the line still being spoken (live model).
-                            state.LiveText.Append(delta.GetString());
-                            state.LastDeltaTime = DateTime.UtcNow;
+                            // Mark speech uncommitted even if the voice was quieter than VOICE_RMS so it still commits.
+                            var now = DateTime.UtcNow;
+                            state.LiveText.Append(deltaText);
+                            state.LastDeltaTime = now;
+                            if (!state.HasUncommittedSpeech)
+                            {
+                                state.HasUncommittedSpeech = true;
+                                state.TurnStartTime = now;
+                            }
                         }
                         // Only show the partial text of the oldest pending turn to keep the order.
                         if (state.CommittedItems.Count == 0 || state.CommittedItems[0] == itemId)
@@ -580,6 +688,13 @@ namespace LiveCaptionsTranslator.apis
                     {
                         string transcript = root.TryGetProperty("transcript", out var t) ? t.GetString() ?? "" : "";
                         state.Completed[itemId] = transcript;
+                        // A mixed-language turn must still be translated in full.
+                        if (root.TryGetProperty("languages", out var detected) && detected.ValueKind == JsonValueKind.Array &&
+                            detected.GetArrayLength() == 1 && detected[0].TryGetProperty("code", out var code))
+                            state.DetectedLanguages[itemId] = code.GetString() ?? "";
+                        else if (root.TryGetProperty("languages", out detected) && detected.ValueKind == JsonValueKind.Array &&
+                                 detected.GetArrayLength() > 1)
+                            state.DetectedLanguages[itemId] = "mixed";
                         TrackUsage(root, itemId, state);
                         if (!state.CommittedItems.Contains(itemId))
                             state.CommittedItems.Add(itemId);
@@ -588,6 +703,8 @@ namespace LiveCaptionsTranslator.apis
                     break;
 
                 case "conversation.item.input_audio_transcription.failed":
+                    if (root.TryGetProperty("error", out _))
+                        HandleError(root, state);
                     if (itemId != null)
                     {
                         state.Completed[itemId] = "";
@@ -664,6 +781,7 @@ namespace LiveCaptionsTranslator.apis
 
                 state.CommittedItems.RemoveAt(0);
                 state.Completed.Remove(head);
+                state.DetectedLanguages.Remove(head, out string? detectedLanguage);
                 state.Partials.Remove(head);
                 state.CommitTimes.Remove(head);
                 state.SpeechStartMs.Remove(head);
@@ -672,13 +790,12 @@ namespace LiveCaptionsTranslator.apis
 
                 transcript = transcript.Trim();
                 if (transcript.Length > 0 && !HALLUCINATIONS.Contains(transcript))
-                    Translator.SubmitTranscript(transcript);
+                    Translator.SubmitTranscript(transcript, detectedLanguage);
             }
         }
 
-        private static readonly SemaphoreSlim sendLock = new(1, 1);
-
-        private static async Task SendJsonAsync(ClientWebSocket ws, object payload, CancellationToken token)
+        private static async Task SendJsonAsync(ClientWebSocket ws, SemaphoreSlim sendLock, object payload,
+            CancellationToken token)
         {
             byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
             await sendLock.WaitAsync(token);

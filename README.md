@@ -3,19 +3,25 @@
 This is my fork of [SakiRinn/LiveCaptions-Translator](https://github.com/SakiRinn/LiveCaptions-Translator). I mostly use it for gaming with Japanese players, reading what they say as Korean subtitles, so the changes lean that way. Everything from the original still works, the stuff below is extra.
 
 **Speech recognition without Windows LiveCaptions**
-- The app can listen to whatever your PC is playing and send it to OpenAI's transcription models instead of reading LiveCaptions. Pick `gpt-transcribe` (cheaper, a line shows up once the person finishes talking) or `gpt-live-transcribe` (text appears while they're still talking, about 4x the price).
+- The app can listen to whatever your PC is playing (or a single chosen app such as a game) and send it to OpenAI's transcription models instead of reading LiveCaptions. Pick `gpt-transcribe` (cheaper, a line shows up once the person finishes talking) or `gpt-live-transcribe` (text appears while they're still talking, about 4x the price).
+- Supports multiple spoken languages (e.g. `ja, en, ko`) and skips translating lines already in your target language.
 - Long silence isn't sent, so you don't pay for dead air.
 - There's a keywords box for names and terms. Writing something like `宝鐘マリン=호쇼 마린` helps recognition and also pins how the name gets translated.
 - LiveCaptions is still there as an option, and the app falls back to it on its own (see below).
 
 **Translation**
-- A `GPT (API Key)` engine on the Responses API. It defaults to `gpt-6-luna` with reasoning off, which costs a couple of cents per hour of subtitles.
-- A `ChatGPT` engine that signs in with your ChatGPT account instead of an API key. Heads up: OpenAI only offers this for personal Plus/Pro plans. My Business workspace gets refused at sign-in, and I haven't been able to test a personal plan yet.
+- A `GPT (API Key)` engine on the Responses API with up-to-date GPT-6 models (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-5.6-luna`) and a **Load Models** button to fetch available models from your OpenAI account. It defaults to `gpt-6-luna` with reasoning off, which costs a couple of cents per hour of subtitles.
 - Every line is translated once and kept in order. The original was built around LiveCaptions rewriting the same sentence over and over, so with finished lines it would sometimes drop one.
+
+**VR Overlay & VRChat Japanese conversation**
+- Shows subtitles inside VR as a SteamVR overlay (Smooth upright follow, locked to headset, or left/right hand wrist display) with auto fade-out after silence and a SteamVR dashboard tab to adjust settings in VR.
+- API Setting → Prompt has a VRChat conversation switch. It adds context to Japanese OpenAI speech recognition and Korean GPT translation without replacing your own prompts or keyword glossary. It is on by default and can be turned off; restart listening after changing it.
+- To use earlier lines when translating, turn on **Use previous lines as translation context** and choose how many to include. This uses more translation tokens, and previous lines may come from different speakers. Context is off by default and remains under your control.
+- In Speech Recognition, use `ja` (or `ja, en, ko`) and add the names you hear under Keywords, optionally with fixed Korean translations such as `宝鐘マリン=호쇼 마린`. Select VRChat under the audio app setting if you only want to capture its sound.
 
 **Keeping an eye on spending**
 - API spend is tracked from the usage OpenAI reports back on every request. Put in your starting balance and the main window shows what's left.
-- When the credit runs out it keeps going instead of stopping: translation moves to ChatGPT (if you're signed in) and then Google, and speech recognition moves to Windows LiveCaptions. LiveCaptions gets started in the background once the balance is low, so the handoff is quick.
+- When the credit runs out it keeps going instead of stopping: translation moves to Google, and speech recognition moves to Windows LiveCaptions. LiveCaptions gets started in the background once the balance is low, so the handoff is quick.
 
 **Small stuff**
 - The main window can show the last few translations above the current one (uses the Display Sentences setting).

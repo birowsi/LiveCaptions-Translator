@@ -43,12 +43,19 @@ namespace LiveCaptionsTranslator.utils
 
         public void Stop()
         {
-            cts?.Cancel();
+            var currentCts = Interlocked.Exchange(ref cts, null);
+            if (currentCts == null)
+                return;
             try
             {
+                currentCts.Cancel();
                 captureTask?.Wait(TimeSpan.FromSeconds(2));
             }
             catch (AggregateException) { }
+            finally
+            {
+                currentCts.Dispose();
+            }
         }
 
         public void Dispose() => Stop();
@@ -139,10 +146,17 @@ namespace LiveCaptionsTranslator.utils
                     while (captureClient.GetNextPacketSize(out uint packetFrames) == 0 && packetFrames > 0)
                     {
                         Check(captureClient.GetBuffer(out IntPtr data, out uint frames, out uint flags, out _, out _));
-                        var samples = new short[frames];
-                        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && frames > 0)
-                            Marshal.Copy(data, samples, 0, (int)frames);
-                        captureClient.ReleaseBuffer(frames);
+                        short[] samples;
+                        try
+                        {
+                            samples = new short[frames];
+                            if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && frames > 0)
+                                Marshal.Copy(data, samples, 0, (int)frames);
+                        }
+                        finally
+                        {
+                            captureClient.ReleaseBuffer(frames);
+                        }
                         if (samples.Length > 0)
                             SamplesAvailable?.Invoke(samples);
                     }
@@ -192,14 +206,24 @@ namespace LiveCaptionsTranslator.utils
                 }, variantPtr, false);
 
                 var handler = new ActivationHandler();
-                ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, IID_IAudioClient,
-                    variantPtr, handler, out var operation);
-                if (!handler.Completed.Wait(TimeSpan.FromSeconds(5)))
-                    throw new TimeoutException("Audio activation timed out.");
+                IActivateAudioInterfaceAsyncOperation? operation = null;
+                try
+                {
+                    ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, IID_IAudioClient,
+                        variantPtr, handler, out operation);
+                    if (!handler.Completed.Wait(TimeSpan.FromSeconds(5)))
+                        throw new TimeoutException("Audio activation timed out.");
 
-                operation.GetActivateResult(out int result, out object activated);
-                Marshal.ThrowExceptionForHR(result);
-                return (IAudioClient)activated;
+                    operation.GetActivateResult(out int result, out object activated);
+                    Marshal.ThrowExceptionForHR(result);
+                    return (IAudioClient)activated;
+                }
+                finally
+                {
+                    if (operation != null)
+                        Marshal.ReleaseComObject(operation);
+                    handler.Completed.Dispose();
+                }
             }
             finally
             {

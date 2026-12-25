@@ -46,6 +46,11 @@ namespace LiveCaptionsTranslator
             ShowLogCard(Translator.Setting.MainWindow.CaptionLogEnabled);
 
             OpenAITranscriber.StatusChanged += () => Dispatcher.BeginInvoke(new Action(UpdateListenButton));
+            Translator.Setting.Transcription.PropertyChanged += (s, e) =>
+            {
+                if (e.PropertyName == "Source")
+                    Dispatcher.BeginInvoke(new Action(UpdateListenButton));
+            };
             UsageTracker.Changed += () => Dispatcher.BeginInvoke(new Action(UpdateUsageText));
             ApiCreditGuard.Changed += () => Dispatcher.BeginInvoke(new Action(UpdateUsageText));
             UpdateListenButton();
@@ -203,7 +208,8 @@ namespace LiveCaptionsTranslator
                 return;
 
             RootNavigation.Navigate(typeof(SettingPage));
-            LiveCaptionsHandler.RestoreLiveCaptions(Translator.Window);
+            if (Translator.Window != null)
+                LiveCaptionsHandler.RestoreLiveCaptions(Translator.Window);
 
             Dispatcher.InvokeAsync(() =>
             {

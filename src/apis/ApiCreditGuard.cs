@@ -4,15 +4,14 @@ namespace LiveCaptionsTranslator.apis
 {
     /*
      * Keeps subtitles going when the OpenAI API credit runs out (if `Setting.CreditFallback` is on):
-     * - Translation: GPT (API key) → ChatGPT plan (Sign in with ChatGPT) → Google.
-     * - Speech recognition: OpenAI → Windows LiveCaptions (ChatGPT plan usage does not cover audio).
+     * - Translation: GPT (API key) → Google.
+     * - Speech recognition: OpenAI → Windows LiveCaptions.
      * Credit counts as used up when the API says so (`insufficient_quota`) or when the tracked
      * remaining balance reaches zero. Setting the balance or resetting the counter clears it.
      */
     public static class ApiCreditGuard
     {
         public const string ROUTE_API = "API key";
-        public const string ROUTE_CHATGPT = "ChatGPT plan";
         public const string ROUTE_GOOGLE = "Google";
 
         // Start LiveCaptions in the background below this balance, so the switch is instant.

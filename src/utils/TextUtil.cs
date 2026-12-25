@@ -32,7 +32,7 @@ namespace LiveCaptionsTranslator.utils
             for (int i = 0; i < splits.Length; i++)
             {
                 splits[i] = splits[i].Trim();
-                if (i == splits.Length - 1)
+                if (i == splits.Length - 1 || splits[i].Length == 0)
                     continue;
 
                 char lastChar = splits[i][^1];
@@ -42,6 +42,60 @@ namespace LiveCaptionsTranslator.utils
                     splits[i] += isCJChar(lastChar) ? "——" : "—";
             }
             return string.Join("", splits);
+        }
+
+        /// <summary>
+        /// Whether a line is already in the target language (e.g. `ko-KR`), so it needs no translation.
+        /// Uses the language detected by speech recognition when there is one, otherwise the script.
+        /// </summary>
+        public static bool IsInLanguage(string text, string? detectedLanguage, string targetLanguage)
+        {
+            string target = NormalizeLanguageCode(targetLanguage);
+            bool hasKana = text.Any(ch => ch is >= '\u3040' and <= '\u30FF');
+            bool hasHan = text.Any(ch => ch is >= '\u4E00' and <= '\u9FFF');
+
+            if (!string.IsNullOrWhiteSpace(detectedLanguage))
+            {
+                if (NormalizeLanguageCode(detectedLanguage) != target)
+                    return false;
+                // Mixed Japanese/Chinese characters inside a line tagged as Korean still need translation.
+                if (target == "ko" && (hasKana || hasHan))
+                    return false;
+                return true;
+            }
+
+            // Without metadata, only skip clearly monolingual text. Mixed text needs translation.
+            var letters = text.Where(char.IsLetter).ToList();
+            if (letters.Count == 0)
+                return false;
+            return target switch
+            {
+                "ko" => !hasKana &&
+                        letters.All(ch => ch is >= '\uAC00' and <= '\uD7A3' or >= '\u3131' and <= '\u318E'),
+                "ja" => hasKana && letters.All(ch => ch is >= '\u3040' and <= '\u30FF' or >= '\u4E00' and <= '\u9FFF'),
+                _ => false
+            };
+        }
+
+        private static string NormalizeLanguageCode(string code)
+        {
+            string primary = code.Split(['-', '_'])[0].Trim().ToLowerInvariant();
+            return primary switch
+            {
+                "kor" => "ko",
+                "jpn" => "ja",
+                "eng" => "en",
+                "zho" or "cmn" or "yue" => "zh",
+                "fra" or "fre" => "fr",
+                "deu" or "ger" => "de",
+                "spa" => "es",
+                "por" => "pt",
+                "rus" => "ru",
+                "tha" => "th",
+                "tur" => "tr",
+                "ara" => "ar",
+                _ => primary
+            };
         }
 
         public static bool isCJChar(char ch)

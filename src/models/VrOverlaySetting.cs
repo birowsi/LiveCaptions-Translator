@@ -9,23 +9,28 @@ namespace LiveCaptionsTranslator.models
      */
     public class VrOverlaySetting : INotifyPropertyChanged
     {
+        // Follows the head with a short delay and stays upright: easier on the eyes than a locked panel.
+        public const string ANCHOR_HEAD_SMOOTH = "Head (Smooth)";
+        // Locked to the headset.
         public const string ANCHOR_HEAD = "Head";
         public const string ANCHOR_LEFT_HAND = "Left Hand";
         public const string ANCHOR_RIGHT_HAND = "Right Hand";
 
         [JsonIgnore]
-        public static List<string> Anchors => [ANCHOR_HEAD, ANCHOR_LEFT_HAND, ANCHOR_RIGHT_HAND];
+        public static List<string> Anchors => [ANCHOR_HEAD_SMOOTH, ANCHOR_HEAD, ANCHOR_LEFT_HAND, ANCHOR_RIGHT_HAND];
 
         public event PropertyChangedEventHandler? PropertyChanged;
 
         private bool enabled = false;
-        private string anchor = ANCHOR_HEAD;
+        private string anchor = ANCHOR_HEAD_SMOOTH;
         private double distance = 1.2;
         private double height = -0.35;
         private double width = 0.9;
         private double backgroundOpacity = 0.55;
         private int previousLines = 2;
         private bool showOriginal = false;
+        private bool subtitlesVisible = true;
+        private double hideAfterSeconds = 8;
 
         public bool Enabled
         {
@@ -102,6 +107,27 @@ namespace LiveCaptionsTranslator.models
             {
                 showOriginal = value;
                 OnPropertyChanged("ShowOriginal");
+            }
+        }
+
+        // Shown or hidden from the VR dashboard panel (which stays available either way).
+        public bool SubtitlesVisible
+        {
+            get => subtitlesVisible;
+            set
+            {
+                subtitlesVisible = value;
+                OnPropertyChanged("SubtitlesVisible");
+            }
+        }
+        // Fade the subtitles out after this many seconds without new speech. 0: never.
+        public double HideAfterSeconds
+        {
+            get => hideAfterSeconds;
+            set
+            {
+                hideAfterSeconds = value;
+                OnPropertyChanged("HideAfterSeconds");
             }
         }
 
