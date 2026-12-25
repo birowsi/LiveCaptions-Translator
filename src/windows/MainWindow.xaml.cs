@@ -45,7 +45,7 @@ namespace LiveCaptionsTranslator
             ToggleTopmost(Translator.Setting.MainWindow.Topmost);
             ShowLogCard(Translator.Setting.MainWindow.CaptionLogEnabled);
 
-            OpenAITranscriber.StatusChanged += () => Dispatcher.BeginInvoke(new Action(UpdateListenButton));
+            SpeechTranscriber.StatusChanged += () => Dispatcher.BeginInvoke(new Action(UpdateListenButton));
             Translator.Setting.Transcription.PropertyChanged += (s, e) =>
             {
                 if (e.PropertyName == "Source")
@@ -59,25 +59,26 @@ namespace LiveCaptionsTranslator
 
         private void ListenButton_Click(object sender, RoutedEventArgs e)
         {
-            if (OpenAITranscriber.IsRunning)
-                OpenAITranscriber.Stop();
+            if (SpeechTranscriber.IsRunning)
+                SpeechTranscriber.Stop();
             else
-                OpenAITranscriber.Start();
+                SpeechTranscriber.Start();
             UpdateListenButton();
         }
 
         public void UpdateListenButton()
         {
-            bool isOpenAI = Translator.Setting.Transcription.IsOpenAI;
-            ListenButton.Visibility = isOpenAI ? Visibility.Visible : Visibility.Collapsed;
+            var transcription = Translator.Setting.Transcription;
+            bool isExternalStt = transcription.IsExternalStt;
+            ListenButton.Visibility = isExternalStt ? Visibility.Visible : Visibility.Collapsed;
             if (ListenButton.Icon is SymbolIcon icon)
             {
-                icon.Symbol = OpenAITranscriber.IsRunning ? SymbolRegular.Mic16 : SymbolRegular.MicOff16;
-                icon.Filled = OpenAITranscriber.IsRunning;
+                icon.Symbol = SpeechTranscriber.IsRunning ? SymbolRegular.Mic16 : SymbolRegular.MicOff16;
+                icon.Filled = SpeechTranscriber.IsRunning;
             }
-            ListenButton.ToolTip = OpenAITranscriber.IsRunning
-                ? $"Stop Listening ({OpenAITranscriber.Status})"
-                : "Start Listening (OpenAI Speech Recognition)";
+            ListenButton.ToolTip = SpeechTranscriber.IsRunning
+                ? $"Stop Listening ({SpeechTranscriber.Status})"
+                : $"Start Listening ({transcription.Source} Speech Recognition)";
         }
 
         private void UpdateUsageText()

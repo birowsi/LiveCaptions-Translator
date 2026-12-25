@@ -51,7 +51,7 @@ namespace LiveCaptionsTranslator
             setting = Setting.Load();
 
             // LiveCaptions is only needed when it is the caption source.
-            if (!setting.Transcription.IsOpenAI)
+            if (!setting.Transcription.IsExternalStt)
                 window = StartLiveCaptions();
         }
 
@@ -86,7 +86,7 @@ namespace LiveCaptionsTranslator
         private static void ApplyCaptionSourceCore()
         {
             ClearContexts();
-            if (Setting.Transcription.IsOpenAI)
+            if (Setting.Transcription.IsExternalStt)
             {
                 var liveCaptions = Window;
                 Window = null;
@@ -99,11 +99,11 @@ namespace LiveCaptionsTranslator
                     }
                     catch (Exception) { }
                 }
-                OpenAITranscriber.Start();
+                SpeechTranscriber.Start();
             }
             else
             {
-                OpenAITranscriber.Stop();
+                SpeechTranscriber.Stop();
                 if (Window == null)
                     Window = StartLiveCaptions();
             }
@@ -220,7 +220,7 @@ namespace LiveCaptionsTranslator
 
             while (true)
             {
-                if (Window == null || Setting.Transcription.IsOpenAI)
+                if (Window == null || Setting.Transcription.IsExternalStt)
                 {
                     Thread.Sleep(Window == null ? 2000 : 100);
                     continue;
@@ -335,7 +335,7 @@ namespace LiveCaptionsTranslator
                 try
                 {
                     // Check LiveCaptions.exe still alive
-                    if (Window == null && !Setting.Transcription.IsOpenAI && !isSwitchingSource)
+                    if (Window == null && !Setting.Transcription.IsExternalStt && !isSwitchingSource)
                     {
                         Caption.DisplayTranslatedCaption = "[WARNING] LiveCaptions was unexpectedly closed, restarting...";
                         Window = LiveCaptionsHandler.LaunchLiveCaptions();
@@ -351,8 +351,8 @@ namespace LiveCaptionsTranslator
 
                         if (LogOnlyFlag)
                         {
-                            // Sentences from OpenAI speech recognition are final, never revisions of the previous one.
-                            bool isOverwrite = !Setting.Transcription.IsOpenAI && await IsOverwrite(originalSnapshot);
+                            // Sentences from external speech recognition are final, never revisions of the previous one.
+                            bool isOverwrite = !Setting.Transcription.IsExternalStt && await IsOverwrite(originalSnapshot);
                             await LogOnly(originalSnapshot, isOverwrite);
                         }
                         else if (pending.KeepOriginal)
@@ -411,8 +411,8 @@ namespace LiveCaptionsTranslator
                 }
 
                 // In LiveCaptions mode, choke briefly after a complete sentence for visual stability.
-                // In OpenAI mode, each line is already final so display it without artificial lag.
-                if (isChoke && !Setting.Transcription.IsOpenAI)
+                // In external STT modes, each line is already final so display it without artificial lag.
+                if (isChoke && !Setting.Transcription.IsExternalStt)
                     Thread.Sleep(720);
                 Thread.Sleep(40);
             }

@@ -52,7 +52,7 @@
                             Click="ListenButton_Click"
                             Icon="{ui:SymbolIcon MicOff16,
                                                  Filled=False}"
-                            ToolTip="Start Listening (OpenAI Speech Recognition)"
+                            ToolTip="Start Listening (Speech Recognition)"
                             Visibility="Collapsed" />
                         <ui:Button
                             x:Name="CaptionLogButton"

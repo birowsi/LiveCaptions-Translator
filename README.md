@@ -3,11 +3,13 @@
 This is my fork of [SakiRinn/LiveCaptions-Translator](https://github.com/SakiRinn/LiveCaptions-Translator). I mostly use it for gaming with Japanese players, reading what they say as Korean subtitles, so the changes lean that way. Everything from the original still works, the stuff below is extra.
 
 **Speech recognition without Windows LiveCaptions**
-- The app can listen to whatever your PC is playing (or a single chosen app such as a game) and send it to OpenAI's transcription models instead of reading LiveCaptions. Pick `gpt-transcribe` (cheaper, a line shows up once the person finishes talking) or `gpt-live-transcribe` (text appears while they're still talking, about 4x the price).
+- The app can listen to whatever your PC is playing (or a single chosen app such as a game) and stream it to **OpenAI** or **Deepgram** instead of reading LiveCaptions:
+  - **OpenAI**: `gpt-transcribe` (cheaper, a line shows up once the person finishes talking) or `gpt-live-transcribe` (text appears while they're still talking, about 4x the price).
+  - **Deepgram**: `nova-3` (streaming with keyterms and single/multi-language support, ~$0.0048/min), `flux-general-multi` (conversational turn detection, ~$0.0078/min), or `nova-2`. Automatically closes the stream during sustained silence and reconnects on speech with a short pre-roll buffer so idle time isn't billed.
 - Supports multiple spoken languages (e.g. `ja, en, ko`) and skips translating lines already in your target language.
-- Long silence isn't sent, so you don't pay for dead air.
-- There's a keywords box for names and terms. Writing something like `宝鐘マリン=호쇼 마린` helps recognition and also pins how the name gets translated.
-- LiveCaptions is still there as an option, and the app falls back to it on its own (see below).
+- Long silence isn't sent/billed, so you don't pay for dead air.
+- There's a keywords box for names and terms. Writing something like `宝鐘マリン=호쇼 마린` boosts recognition (OpenAI keywords / Deepgram keyterms) and also pins how the name gets translated.
+- LiveCaptions is still there as an option, and OpenAI STT falls back to it on its own when OpenAI credit runs out (see below).
 
 **Translation**
 - A `GPT (API Key)` engine on the Responses API with up-to-date GPT-6 models (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-5.6-luna`) and a **Load Models** button to fetch available models from your OpenAI account. It defaults to `gpt-6-luna` with reasoning off, which costs a couple of cents per hour of subtitles.

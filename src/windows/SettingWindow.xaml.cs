@@ -20,6 +20,7 @@ namespace LiveCaptionsTranslator
     {
         private System.Windows.Controls.Button currentSelected;
         private Dictionary<string, FrameworkElement> sectionReferences;
+        private bool isInitializing = true;
 
         public SettingWindow()
         {
@@ -37,20 +38,28 @@ namespace LiveCaptionsTranslator
 
         private void Initialize()
         {
-            sectionReferences = new Dictionary<string, FrameworkElement>
+            isInitializing = true;
+            try
             {
-                { "General", ContentPanel },
-                { "Prompt", PromptSection }
-            };
+                sectionReferences = new Dictionary<string, FrameworkElement>
+                {
+                    { "General", ContentPanel },
+                    { "Prompt", PromptSection }
+                };
 
-            foreach (var apiName in TranslateAPI.TRANSLATE_FUNCTIONS.Keys.Where(apiName =>
-                         !TranslateAPI.NO_CONFIG_APIS.Contains(apiName)))
-            {
-                sectionReferences[apiName] = FindName($"{apiName}Section") as StackPanel;
-                SwitchConfig(apiName, Translator.Setting.ConfigIndices[apiName]);
+                foreach (var apiName in TranslateAPI.TRANSLATE_FUNCTIONS.Keys.Where(apiName =>
+                             !TranslateAPI.NO_CONFIG_APIS.Contains(apiName)))
+                {
+                    sectionReferences[apiName] = FindName($"{apiName}Section") as StackPanel;
+                    SwitchConfig(apiName, Translator.Setting.ConfigIndices[apiName]);
+                }
+
+                InitializeTranscriptionAndUsage();
             }
-
-            InitializeTranscriptionAndUsage();
+            finally
+            {
+                isInitializing = false;
+            }
         }
 
         private void InitializeTranscriptionAndUsage()
@@ -70,10 +79,13 @@ namespace LiveCaptionsTranslator
             TranscriptionSourceBox.ItemsSource = TranscriptionSetting.Sources;
             TranscriptionSourceBox.SelectedItem = Translator.Setting.Transcription.Source;
             appliedAudioApp = Translator.Setting.Transcription.AudioApp.Trim();
+            appliedDeepgramModel = Translator.Setting.Transcription.DeepgramModel.Trim();
             TranscriptionModelBox.ItemsSource = TranscriptionSetting.Models;
             TranscriptionModelBox.SelectedItem = Translator.Setting.Transcription.Model;
             TranscriptionDelayBox.ItemsSource = TranscriptionSetting.Delays;
             TranscriptionDelayBox.SelectedItem = Translator.Setting.Transcription.Delay;
+            DeepgramModelBox.ItemsSource = TranscriptionSetting.DeepgramModels;
+            DeepgramModelBox.Text = Translator.Setting.Transcription.DeepgramModel;
             // Apply a new model right away instead of waiting for the next restart.
             TranscriptionModelBox.SelectionChanged += (sender, args) => OpenAITranscriber.Restart();
             TranscriptionDelayBox.SelectionChanged += (sender, args) => OpenAITranscriber.Restart();
@@ -92,18 +104,31 @@ namespace LiveCaptionsTranslator
 
             Action onStatusChanged = () => Dispatcher.BeginInvoke(new Action(UpdateTranscriptionStatus));
             Action onUsageChanged = () => Dispatcher.BeginInvoke(new Action(UpdateUsage));
-            OpenAITranscriber.StatusChanged += onStatusChanged;
+            SpeechTranscriber.StatusChanged += onStatusChanged;
             UsageTracker.Changed += onUsageChanged;
             ApiCreditGuard.Changed += onUsageChanged;
             Closed += (sender, args) =>
             {
-                OpenAITranscriber.StatusChanged -= onStatusChanged;
+                SpeechTranscriber.StatusChanged -= onStatusChanged;
                 UsageTracker.Changed -= onUsageChanged;
                 ApiCreditGuard.Changed -= onUsageChanged;
             };
 
+            UpdateTranscriptionProviderVisibility();
             UpdateTranscriptionStatus();
             UpdateUsage();
+        }
+
+        private void UpdateTranscriptionProviderVisibility()
+        {
+            bool isDeepgram = Translator.Setting.Transcription.IsDeepgram;
+            OpenAIApiKeyPanel.Visibility = isDeepgram ? Visibility.Collapsed : Visibility.Visible;
+            OpenAIModelRow.Visibility = isDeepgram ? Visibility.Collapsed : Visibility.Visible;
+            OpenAIContextPanel.Visibility = isDeepgram ? Visibility.Collapsed : Visibility.Visible;
+            OpenAIVadPanel.Visibility = isDeepgram ? Visibility.Collapsed : Visibility.Visible;
+
+            DeepgramApiKeyPanel.Visibility = isDeepgram ? Visibility.Visible : Visibility.Collapsed;
+            DeepgramModelRow.Visibility = isDeepgram ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void ContextCount_ValueChanged(object sender, NumberBoxValueChangedEventArgs args)
@@ -119,8 +144,8 @@ namespace LiveCaptionsTranslator
 
         private void UpdateTranscriptionStatus()
         {
-            TranscriptionStatusText.Text = Translator.Setting.Transcription.IsOpenAI
-                ? $"Status: {(OpenAITranscriber.IsRunning ? OpenAITranscriber.Status : "Stopped (press the microphone button on the main window)")}"
+            TranscriptionStatusText.Text = Translator.Setting.Transcription.IsExternalStt
+                ? $"Status: {(SpeechTranscriber.IsRunning ? SpeechTranscriber.Status : "Stopped (press the microphone button on the main window)")}"
                 : "Status: using Windows LiveCaptions.";
         }
 
@@ -149,19 +174,47 @@ namespace LiveCaptionsTranslator
 
         private void TranscriptionSourceBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (e.AddedItems.Count == 0 || e.AddedItems[0] is not string source)
+            if (isInitializing || e.AddedItems.Count == 0 || e.AddedItems[0] is not string source)
                 return;
             var transcription = Translator.Setting.Transcription;
             if (transcription.Source != source)
                 transcription.Source = source;
 
+            UpdateTranscriptionProviderVisibility();
+
             // Only switch when the running source differs from the selection.
             bool needsSwitch = !Translator.IsSwitchingSource &&
-                               (transcription.IsOpenAI ? !OpenAITranscriber.IsRunning : Translator.Window == null);
+                               (transcription.IsExternalStt ? !SpeechTranscriber.IsRunning : Translator.Window == null);
             if (needsSwitch)
                 Task.Run(Translator.ApplyCaptionSource);
             (App.Current.MainWindow as MainWindow)?.UpdateListenButton();
             UpdateTranscriptionStatus();
+        }
+
+        private string? appliedDeepgramModel = null;
+
+        private void DeepgramModelBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (e.AddedItems.Count > 0 && e.AddedItems[0] is string model)
+            {
+                Translator.Setting.Transcription.DeepgramModel = model;
+                ApplyDeepgramModel();
+            }
+        }
+
+        private void DeepgramModelBox_LostFocus(object sender, RoutedEventArgs e)
+        {
+            ApplyDeepgramModel();
+        }
+
+        private void ApplyDeepgramModel()
+        {
+            string model = Translator.Setting.Transcription.DeepgramModel.Trim();
+            if (model == appliedDeepgramModel)
+                return;
+            appliedDeepgramModel = model;
+            if (Translator.Setting.Transcription.IsDeepgram)
+                DeepgramTranscriber.Restart();
         }
 
         // Apps that have a window, as candidates for listening to one app only.
@@ -214,7 +267,7 @@ namespace LiveCaptionsTranslator
             if (audioApp == appliedAudioApp)
                 return;
             appliedAudioApp = audioApp;
-            OpenAITranscriber.Restart();
+            SpeechTranscriber.Restart();
         }
 
         private void SetBalanceButton_Click(object sender, RoutedEventArgs e)

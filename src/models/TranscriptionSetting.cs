@@ -8,29 +8,41 @@ namespace LiveCaptionsTranslator.models
      * Where the source captions come from.
      * - LiveCaptions: Windows LiveCaptions (free, on-device).
      * - OpenAI: PC audio (WASAPI loopback) streamed to an OpenAI Realtime transcription session.
+     * - Deepgram: PC audio (WASAPI loopback) streamed to Deepgram's live WebSocket STT (Nova-3 / Flux).
      */
     public class TranscriptionSetting : INotifyPropertyChanged
     {
         public const string SOURCE_LIVECAPTIONS = "LiveCaptions";
         public const string SOURCE_OPENAI = "OpenAI";
+        public const string SOURCE_DEEPGRAM = "Deepgram";
 
         [JsonIgnore]
-        public static List<string> Sources => [SOURCE_LIVECAPTIONS, SOURCE_OPENAI];
+        public static List<string> Sources => [SOURCE_LIVECAPTIONS, SOURCE_OPENAI, SOURCE_DEEPGRAM];
         [JsonIgnore]
         public static List<string> Models => [MODEL_TRANSCRIBE, MODEL_LIVE_TRANSCRIBE];
         [JsonIgnore]
+        public static List<string> DeepgramModels => [MODEL_DEEPGRAM_NOVA3, MODEL_DEEPGRAM_FLUX_MULTI, MODEL_DEEPGRAM_NOVA2];
+        [JsonIgnore]
         public static List<string> Delays => ["minimal", "low", "medium", "high", "xhigh"];
 
+        // OpenAI STT models.
         // Transcribes each finished line; cheapest ($0.0045/min).
         public const string MODEL_TRANSCRIBE = "gpt-transcribe";
         // Streams text while someone is still talking; faster but pricier ($0.017/min).
         public const string MODEL_LIVE_TRANSCRIBE = "gpt-live-transcribe";
 
+        // Deepgram STT models.
+        public const string MODEL_DEEPGRAM_NOVA3 = "nova-3";
+        public const string MODEL_DEEPGRAM_FLUX_MULTI = "flux-general-multi";
+        public const string MODEL_DEEPGRAM_NOVA2 = "nova-2";
+
         public event PropertyChangedEventHandler? PropertyChanged;
 
         private string source = SOURCE_LIVECAPTIONS;
         private string apiKey = "";
-        private string model = "gpt-transcribe";
+        private string model = MODEL_TRANSCRIBE;
+        private string deepgramApiKey = "";
+        private string deepgramModel = MODEL_DEEPGRAM_NOVA3;
         private string language = "ja";
         private string keywords = "";
         private string prompt = "";
@@ -66,6 +78,24 @@ namespace LiveCaptionsTranslator.models
             {
                 model = value;
                 OnPropertyChanged("Model");
+            }
+        }
+        public string DeepgramApiKey
+        {
+            get => deepgramApiKey;
+            set
+            {
+                deepgramApiKey = value;
+                OnPropertyChanged("DeepgramApiKey");
+            }
+        }
+        public string DeepgramModel
+        {
+            get => deepgramModel;
+            set
+            {
+                deepgramModel = value;
+                OnPropertyChanged("DeepgramModel");
             }
         }
         // Expected spoken languages, e.g. `ja` or `ja, en, zh` (ISO 639-1). Empty for auto-detection.
@@ -151,9 +181,16 @@ namespace LiveCaptionsTranslator.models
 
         [JsonIgnore]
         public bool IsOpenAI => source == SOURCE_OPENAI;
+        [JsonIgnore]
+        public bool IsDeepgram => source == SOURCE_DEEPGRAM;
+        // True whenever PC audio is captured directly instead of reading Windows LiveCaptions.
+        [JsonIgnore]
+        public bool IsExternalStt => IsOpenAI || IsDeepgram;
         // Live models stream text before a line ends and need the app to decide where lines end.
         [JsonIgnore]
         public bool IsLiveModel => model is MODEL_LIVE_TRANSCRIBE or "gpt-realtime-whisper";
+        [JsonIgnore]
+        public bool IsDeepgramFlux => deepgramModel.StartsWith("flux-", StringComparison.OrdinalIgnoreCase);
 
         // Each keyword may carry a fixed translation: `原文=번역`.
         private IEnumerable<(string Source, string? Translation)> ParseKeywords()

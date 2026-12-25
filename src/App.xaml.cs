@@ -16,14 +16,14 @@ namespace LiveCaptionsTranslator
             Task.Run(() => Translator.TranslateLoop());
             Task.Run(() => Translator.DisplayLoop());
 
-            if (Translator.Setting?.Transcription.IsOpenAI == true)
-                OpenAITranscriber.Start();
+            if (Translator.Setting?.Transcription.IsExternalStt == true)
+                SpeechTranscriber.Start();
             VrSubtitleOverlay.Start();
         }
 
         private static void OnProcessExit(object sender, EventArgs e)
         {
-            OpenAITranscriber.Stop();
+            SpeechTranscriber.Stop();
             VrSubtitleOverlay.Stop();
             if (Translator.Window != null)
             {

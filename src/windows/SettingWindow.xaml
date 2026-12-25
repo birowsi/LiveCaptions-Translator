@@ -319,7 +319,7 @@
                                     <StackPanel Margin="15,0,15,0">
                                         <ui:TextBlock
                                             Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                            Text="Where the source captions come from. OpenAI listens to your PC audio. gpt-transcribe writes each line after it ends (0.0045 USD per minute, cheapest). gpt-live-transcribe shows text while someone is still talking (0.017 USD per minute). Long silence is not sent."
+                                            Text="Where the source captions come from. OpenAI and Deepgram listen directly to your PC audio (or a single app). OpenAI: gpt-transcribe ($0.0045/min) or gpt-live-transcribe ($0.017/min). Deepgram: nova-3 (~$0.0048/min) or flux-general-multi (~$0.0078/min). Long silence is not billed."
                                             TextWrapping="Wrap" />
                                         <Grid Margin="0,12,0,0">
                                             <Grid.ColumnDefinitions>
@@ -349,10 +349,11 @@
                                                     Padding="10,4,10,7"
                                                     FontSize="13.3"
                                                     PlaceholderText="ja, en, zh"
-                                                    ToolTip="Languages people speak, separated by commas (e.g. ja, en, zh). Empty: detect automatically."
+                                                    ToolTip="Languages people speak (e.g. ja, or ja, en). Deepgram uses single language when one code is given, or multi when empty / multiple."
                                                     Text="{Binding Transcription.Language, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                             </StackPanel>
                                             <StackPanel
+                                                x:Name="OpenAIApiKeyPanel"
                                                 Grid.Column="2"
                                                 Margin="15,0,0,0"
                                                 Orientation="Vertical">
@@ -364,9 +365,23 @@
                                                     FontSize="13.3"
                                                     Password="{Binding Transcription.ApiKey, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                             </StackPanel>
+                                            <StackPanel
+                                                x:Name="DeepgramApiKeyPanel"
+                                                Grid.Column="2"
+                                                Margin="15,0,0,0"
+                                                Orientation="Vertical"
+                                                Visibility="Collapsed">
+                                                <ui:TextBlock Margin="2.5,0,0,5" Text="Deepgram API Key" />
+                                                <ui:PasswordBox
+                                                    Width="260"
+                                                    Height="30"
+                                                    Padding="10,4,10,7"
+                                                    FontSize="13.3"
+                                                    Password="{Binding Transcription.DeepgramApiKey, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                            </StackPanel>
                                         </Grid>
 
-                                        <Grid Margin="0,12,0,0">
+                                        <Grid x:Name="OpenAIModelRow" Margin="0,12,0,0">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="Auto" />
@@ -396,6 +411,33 @@
                                             </StackPanel>
                                         </Grid>
 
+                                        <StackPanel
+                                            x:Name="DeepgramModelRow"
+                                            Margin="0,12,0,0"
+                                            Orientation="Vertical"
+                                            Visibility="Collapsed">
+                                            <ui:TextBlock Margin="2.5,0,0,5" Text="Deepgram Model" />
+                                            <ComboBox
+                                                x:Name="DeepgramModelBox"
+                                                Width="220"
+                                                Height="30"
+                                                HorizontalAlignment="Left"
+                                                Padding="10,4,10,7"
+                                                FontSize="13.3"
+                                                IsEditable="True"
+                                                LostFocus="DeepgramModelBox_LostFocus"
+                                                SelectionChanged="DeepgramModelBox_SelectionChanged"
+                                                Text="{Binding Transcription.DeepgramModel, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                            <ui:TextBlock
+                                                Margin="2.5,6,0,0"
+                                                Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                TextWrapping="Wrap">
+                                                <Run Text="nova-3: high-accuracy streaming with keyterms (use ja for Japanese, ko for Korean, or empty/multiple for multi). flux-general-multi: conversational turn detection. Manage keys &amp; usage at " />
+                                                <Hyperlink NavigateUri="https://console.deepgram.com" RequestNavigate="OpenLink_RequestNavigate">console.deepgram.com</Hyperlink>
+                                                <Run Text="." />
+                                            </ui:TextBlock>
+                                        </StackPanel>
+
                                         <ui:TextBlock Margin="2.5,12,0,5" Text="Listen To (empty: everything the PC plays; pick an app to hear only that app)" />
                                         <ComboBox
                                             x:Name="AudioAppBox"
@@ -420,13 +462,15 @@
                                             Text="{Binding Transcription.Keywords, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
                                             TextWrapping="Wrap"
                                             VerticalScrollBarVisibility="Auto" />
-                                        <ui:TextBlock Margin="2.5,10,0,5" Text="Context (what you are listening to)" />
-                                        <ui:TextBox
-                                            ClearButtonEnabled="False"
-                                            FontSize="13.3"
-                                            PlaceholderText="e.g. A Japanese anime episode about a high school band."
-                                            Text="{Binding Transcription.Prompt, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
-                                            TextWrapping="Wrap" />
+                                        <StackPanel x:Name="OpenAIContextPanel" Orientation="Vertical">
+                                            <ui:TextBlock Margin="2.5,10,0,5" Text="Context (what you are listening to)" />
+                                            <ui:TextBox
+                                                ClearButtonEnabled="False"
+                                                FontSize="13.3"
+                                                PlaceholderText="e.g. A Japanese anime episode about a high school band."
+                                                Text="{Binding Transcription.Prompt, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
+                                                TextWrapping="Wrap" />
+                                        </StackPanel>
 
                                         <Grid Margin="0,12,0,0">
                                             <Grid.ColumnDefinitions>
@@ -435,8 +479,9 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel
+                                                x:Name="OpenAIVadPanel"
                                                 Grid.Column="0"
-                                                Margin="0,0,0,0"
+                                                Margin="0,0,15,0"
                                                 Orientation="Vertical">
                                                 <ui:TextBlock Margin="2.5,0,0,5" Text="Voice Threshold (0-1)" />
                                                 <ui:NumberBox
@@ -452,7 +497,7 @@
                                             </StackPanel>
                                             <StackPanel
                                                 Grid.Column="1"
-                                                Margin="15,0,0,0"
+                                                Margin="0,0,15,0"
                                                 Orientation="Vertical">
                                                 <ui:TextBlock Margin="2.5,0,0,5" Text="Pause to End Line (ms)" />
                                                 <ui:NumberBox
@@ -468,7 +513,6 @@
                                             </StackPanel>
                                             <StackPanel
                                                 Grid.Column="2"
-                                                Margin="15,0,0,0"
                                                 Orientation="Vertical">
                                                 <ui:TextBlock Margin="2.5,0,0,5" Text="Max Line Length (s)" />
                                                 <ui:NumberBox

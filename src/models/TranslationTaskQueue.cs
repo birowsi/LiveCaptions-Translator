@@ -48,9 +48,9 @@
         private async Task OnTaskCompleted(TranslationTask translationTask)
         {
             // LiveCaptions keeps rewriting the same sentence, so an older task is an outdated version of
-            // a newer one and can be dropped. OpenAI speech recognition emits each sentence once and final,
-            // so every task must be kept and shown in order.
-            if (Translator.Setting.Transcription.IsOpenAI)
+            // a newer one and can be dropped. External speech recognition (OpenAI / Deepgram) emits each
+            // sentence once and final, so every task must be kept and shown in order.
+            if (Translator.Setting.Transcription.IsExternalStt)
             {
                 await OnFinalSentenceCompleted();
                 return;

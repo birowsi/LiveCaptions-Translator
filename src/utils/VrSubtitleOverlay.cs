@@ -96,7 +96,7 @@ namespace LiveCaptionsTranslator.utils
                 if (args.PropertyName == "Anchor")
                     hasFollowPose = false;
             };
-            OpenAITranscriber.StatusChanged += () => isPanelDirty = true;
+            SpeechTranscriber.StatusChanged += () => isPanelDirty = true;
             ApiCreditGuard.Changed += () => isPanelDirty = true;
             UsageTracker.Changed += () => isPanelDirty = true;
 
@@ -628,8 +628,8 @@ namespace LiveCaptionsTranslator.utils
         private static List<string> PanelStatus()
         {
             var transcription = Translator.Setting.Transcription;
-            string listening = transcription.IsOpenAI
-                ? (OpenAITranscriber.IsRunning ? OpenAITranscriber.Status : "Not listening")
+            string listening = transcription.IsExternalStt
+                ? (SpeechTranscriber.IsRunning ? SpeechTranscriber.Status : "Not listening")
                 : "Using Windows LiveCaptions";
             string credit = UsageTracker.StartingBalance > 0
                 ? $"{UsageTracker.FormatUSD(UsageTracker.RemainingBalance)} left"
@@ -640,22 +640,22 @@ namespace LiveCaptionsTranslator.utils
         private static List<PanelButton> BuildPanelButtons()
         {
             var s = Settings;
-            bool isOpenAI = Translator.Setting.Transcription.IsOpenAI;
+            bool isExternalStt = Translator.Setting.Transcription.IsExternalStt;
             var buttons = new List<PanelButton>
             {
                 new(new Rect(24, 112, 288, 56), s.SubtitlesVisible ? "Subtitles: On" : "Subtitles: Off", s.SubtitlesVisible,
                     () => s.SubtitlesVisible = !s.SubtitlesVisible),
                 new(new Rect(328, 112, 288, 56),
-                    !isOpenAI ? "Listening: LiveCaptions" : OpenAITranscriber.IsRunning ? "Listening: On" : "Listening: Off",
-                    isOpenAI && OpenAITranscriber.IsRunning,
+                    !isExternalStt ? "Listening: LiveCaptions" : SpeechTranscriber.IsRunning ? "Listening: On" : "Listening: Off",
+                    isExternalStt && SpeechTranscriber.IsRunning,
                     () =>
                     {
-                        if (!Translator.Setting.Transcription.IsOpenAI)
+                        if (!Translator.Setting.Transcription.IsExternalStt)
                             return;
-                        if (OpenAITranscriber.IsRunning)
-                            OpenAITranscriber.Stop();
+                        if (SpeechTranscriber.IsRunning)
+                            SpeechTranscriber.Stop();
                         else
-                            OpenAITranscriber.Start();
+                            SpeechTranscriber.Start();
                     }),
             };
 
