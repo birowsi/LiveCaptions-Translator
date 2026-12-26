@@ -47,6 +47,16 @@ namespace LiveCaptionsTranslator.utils
             { "whisper-1", 0.006 },
         };
 
+        // Deepgram streaming USD per minute (Pay-As-You-Go standard list rates).
+        private static readonly Dictionary<string, double> DEEPGRAM_AUDIO_PRICES = new()
+        {
+            { "nova-3-multi", 0.0092 },
+            { "nova-3", 0.0077 },
+            { "flux-general-multi", 0.0078 },
+            { "flux-general-en", 0.0065 },
+            { "nova-2", 0.0059 },
+        };
+
         public class UsageData
         {
             public double StartingBalance { get; set; } = 0;
@@ -61,6 +71,13 @@ namespace LiveCaptionsTranslator.utils
             public bool HasUnpricedUsage { get; set; } = false;
             public DateTime Since { get; set; } = DateTime.Now;
 
+            // Deepgram STT usage is tracked separately so it never affects OpenAI credit fallback.
+            public double DeepgramStartingBalance { get; set; } = 0;
+            public double DeepgramCost { get; set; } = 0;
+            public double DeepgramSeconds { get; set; } = 0;
+            public bool DeepgramHasUnpricedUsage { get; set; } = false;
+            public DateTime DeepgramSince { get; set; } = DateTime.Now;
+
             public UsageData Clone() => (UsageData)MemberwiseClone();
         }
 
@@ -68,12 +85,17 @@ namespace LiveCaptionsTranslator.utils
         private static readonly UsageData data = Load();
 
         public static double SessionCost { get; private set; } = 0;
+        public static double DeepgramSessionCost { get; private set; } = 0;
 
         public static event Action? Changed;
 
         public static double TotalCost => data.TotalCost;
         public static double StartingBalance => data.StartingBalance;
         public static double RemainingBalance => data.StartingBalance - data.TotalCost;
+
+        public static double DeepgramTotalCost => data.DeepgramCost;
+        public static double DeepgramStartingBalance => data.DeepgramStartingBalance;
+        public static double DeepgramRemainingBalance => data.DeepgramStartingBalance - data.DeepgramCost;
 
         public static UsageData Snapshot()
         {
@@ -152,6 +174,58 @@ namespace LiveCaptionsTranslator.utils
                 data.HasUnpricedUsage = false;
                 data.Since = DateTime.Now;
                 SessionCost = 0;
+                Save();
+            }
+            Changed?.Invoke();
+        }
+
+        public static void AddDeepgramTranscription(string model, bool isMultilingual, double seconds)
+        {
+            if (seconds <= 0)
+                return;
+
+            string priceKey = isMultilingual && model.Equals("nova-3", StringComparison.OrdinalIgnoreCase)
+                ? "nova-3-multi"
+                : model.ToLowerInvariant();
+            double cost = 0;
+            bool isPriced = TryFindPrice(DEEPGRAM_AUDIO_PRICES, priceKey, out var pricePerMinute);
+            if (isPriced)
+                cost = seconds / 60 * pricePerMinute;
+
+            lock (usageLock)
+            {
+                data.DeepgramSeconds += seconds;
+                data.DeepgramCost += cost;
+                data.DeepgramHasUnpricedUsage |= !isPriced;
+                DeepgramSessionCost += cost;
+                Save();
+            }
+            Changed?.Invoke();
+        }
+
+        public static void SetDeepgramStartingBalance(double balance)
+        {
+            lock (usageLock)
+            {
+                data.DeepgramStartingBalance = Math.Max(0, balance);
+                Save();
+            }
+            Changed?.Invoke();
+        }
+
+        /// <summary>
+        /// Resets Deepgram's tracked spent counter and sets its starting balance (e.g. after syncing from API).
+        /// </summary>
+        public static void ResetDeepgram(double startingBalance)
+        {
+            lock (usageLock)
+            {
+                data.DeepgramStartingBalance = Math.Max(0, startingBalance);
+                data.DeepgramCost = 0;
+                data.DeepgramSeconds = 0;
+                data.DeepgramHasUnpricedUsage = false;
+                data.DeepgramSince = DateTime.Now;
+                DeepgramSessionCost = 0;
                 Save();
             }
             Changed?.Invoke();

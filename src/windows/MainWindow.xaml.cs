@@ -49,7 +49,11 @@ namespace LiveCaptionsTranslator
             Translator.Setting.Transcription.PropertyChanged += (s, e) =>
             {
                 if (e.PropertyName == "Source")
-                    Dispatcher.BeginInvoke(new Action(UpdateListenButton));
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        UpdateListenButton();
+                        UpdateUsageText();
+                    }));
             };
             UsageTracker.Changed += () => Dispatcher.BeginInvoke(new Action(UpdateUsageText));
             ApiCreditGuard.Changed += () => Dispatcher.BeginInvoke(new Action(UpdateUsageText));
@@ -84,19 +88,54 @@ namespace LiveCaptionsTranslator
         private void UpdateUsageText()
         {
             var usage = UsageTracker.Snapshot();
-            bool hasUsage = usage.TotalCost > 0 || usage.StartingBalance > 0;
-            UsageText.Visibility = hasUsage ? Visibility.Visible : Visibility.Collapsed;
-            UsageText.Text = usage.StartingBalance > 0
-                ? $"{UsageTracker.FormatUSD(usage.StartingBalance - usage.TotalCost)} left"
-                : UsageTracker.FormatUSD(usage.TotalCost);
+            bool hasOpenAI = usage.TotalCost > 0 || usage.StartingBalance > 0;
+            bool showDeepgram = Translator.Setting.Transcription.IsDeepgram &&
+                                (usage.DeepgramCost > 0 || usage.DeepgramStartingBalance > 0);
+            if (!showDeepgram && !hasOpenAI && (usage.DeepgramCost > 0 || usage.DeepgramStartingBalance > 0))
+                showDeepgram = true;
+
+            UsageText.Visibility = (hasOpenAI || showDeepgram) ? Visibility.Visible : Visibility.Collapsed;
+
+            var parts = new List<string>();
+            if (hasOpenAI)
+            {
+                string openAiText = usage.StartingBalance > 0
+                    ? $"{UsageTracker.FormatUSD(usage.StartingBalance - usage.TotalCost)} left"
+                    : UsageTracker.FormatUSD(usage.TotalCost);
+                parts.Add(showDeepgram ? $"OpenAI {openAiText}" : openAiText);
+            }
+            if (showDeepgram)
+            {
+                string dgText = usage.DeepgramStartingBalance > 0
+                    ? $"{UsageTracker.FormatUSD(usage.DeepgramStartingBalance - usage.DeepgramCost)} left"
+                    : UsageTracker.FormatUSD(usage.DeepgramCost);
+                parts.Add($"DG {dgText}");
+            }
             // Show which fallback translates once the API credit is used up.
             if (ApiCreditGuard.TranslationRoute != ApiCreditGuard.ROUTE_API)
-                UsageText.Text += $" · {ApiCreditGuard.TranslationRoute}";
-            UsageText.ToolTip =
-                $"Spent {UsageTracker.FormatUSD(usage.TotalCost)} since {usage.Since:yyyy-MM-dd} " +
-                $"(this session {UsageTracker.FormatUSD(UsageTracker.SessionCost)})\n" +
-                $"Speech recognition {UsageTracker.FormatUSD(usage.TranscriptionCost)} · " +
-                $"Translation {UsageTracker.FormatUSD(usage.TranslationCost)}";
+                parts.Add(ApiCreditGuard.TranslationRoute);
+
+            UsageText.Text = string.Join(" · ", parts);
+
+            var tooltipLines = new List<string>();
+            if (hasOpenAI)
+            {
+                tooltipLines.Add(
+                    $"OpenAI: spent {UsageTracker.FormatUSD(usage.TotalCost)} since {usage.Since:yyyy-MM-dd} " +
+                    $"(this session {UsageTracker.FormatUSD(UsageTracker.SessionCost)})\n" +
+                    $"  STT {UsageTracker.FormatUSD(usage.TranscriptionCost)} · " +
+                    $"Translation {UsageTracker.FormatUSD(usage.TranslationCost)}");
+            }
+            if (usage.DeepgramCost > 0 || usage.DeepgramStartingBalance > 0 || Translator.Setting.Transcription.IsDeepgram)
+            {
+                string dgRem = usage.DeepgramStartingBalance > 0
+                    ? $" · {UsageTracker.FormatUSD(usage.DeepgramStartingBalance - usage.DeepgramCost)} left"
+                    : "";
+                tooltipLines.Add(
+                    $"Deepgram: spent {UsageTracker.FormatUSD(usage.DeepgramCost)}{dgRem} " +
+                    $"({usage.DeepgramSeconds / 60:0.0} min, this session {UsageTracker.FormatUSD(UsageTracker.DeepgramSessionCost)})");
+            }
+            UsageText.ToolTip = string.Join("\n", tooltipLines);
         }
 
         private void TopmostButton_Click(object sender, RoutedEventArgs e)

@@ -606,6 +606,60 @@
                                             <Run Text="Official numbers (updated with a delay): " />
                                             <Hyperlink NavigateUri="https://platform.openai.com/usage" RequestNavigate="OpenLink_RequestNavigate">platform.openai.com/usage</Hyperlink>
                                         </ui:TextBlock>
+
+                                        <Separator Margin="0,16,0,14" />
+
+                                        <ui:TextBlock FontSize="15" FontWeight="SemiBold" Text="Deepgram STT" />
+                                        <ui:TextBlock
+                                            Margin="0,4,0,0"
+                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                            Text="Tracked separately from OpenAI credit so Deepgram speech recognition never triggers OpenAI credit fallback. Sync reads the live project balance if your API key has billing:read permission, or enter your balance manually (e.g. 200)."
+                                            TextWrapping="Wrap" />
+                                        <ui:TextBlock
+                                            x:Name="DeepgramUsageSummaryText"
+                                            Margin="0,10,0,0"
+                                            FontSize="16"
+                                            FontWeight="SemiBold"
+                                            TextWrapping="Wrap" />
+                                        <ui:TextBlock
+                                            x:Name="DeepgramUsageDetailText"
+                                            Margin="0,6,0,0"
+                                            TextWrapping="Wrap" />
+                                        <StackPanel Margin="0,12,0,0" Orientation="Horizontal">
+                                            <StackPanel Orientation="Vertical">
+                                                <ui:TextBlock Margin="2.5,0,0,5" Text="Deepgram Balance (USD)" />
+                                                <ui:NumberBox
+                                                    x:Name="DeepgramStartingBalanceBox"
+                                                    Width="130"
+                                                    Height="30"
+                                                    Padding="10,4,10,7"
+                                                    ClearButtonEnabled="False"
+                                                    FontSize="13.3"
+                                                    Maximum="10000"
+                                                    Minimum="0"
+                                                    SmallChange="1" />
+                                            </StackPanel>
+                                            <ui:Button
+                                                Margin="10,0,0,0"
+                                                VerticalAlignment="Bottom"
+                                                Click="DeepgramSetBalanceButton_Click"
+                                                Content="Set" />
+                                            <ui:Button
+                                                Margin="10,0,0,0"
+                                                VerticalAlignment="Bottom"
+                                                Click="DeepgramResetUsageButton_Click"
+                                                Content="Reset Counter" />
+                                            <ui:Button
+                                                x:Name="DeepgramSyncBalanceButton"
+                                                Margin="10,0,0,0"
+                                                VerticalAlignment="Bottom"
+                                                Click="DeepgramSyncBalanceButton_Click"
+                                                Content="Sync from API" />
+                                        </StackPanel>
+                                        <ui:TextBlock Margin="0,10,0,0" TextWrapping="Wrap">
+                                            <Run Text="Deepgram billing console: " />
+                                            <Hyperlink NavigateUri="https://console.deepgram.com" RequestNavigate="OpenLink_RequestNavigate">console.deepgram.com</Hyperlink>
+                                        </ui:TextBlock>
                                     </StackPanel>
                                 </ui:Card>
                             </StackPanel>

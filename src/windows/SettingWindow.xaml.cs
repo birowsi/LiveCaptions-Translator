@@ -101,6 +101,7 @@ namespace LiveCaptionsTranslator
             }
 
             StartingBalanceBox.Value = UsageTracker.StartingBalance;
+            DeepgramStartingBalanceBox.Value = UsageTracker.DeepgramStartingBalance;
 
             Action onStatusChanged = () => Dispatcher.BeginInvoke(new Action(UpdateTranscriptionStatus));
             Action onUsageChanged = () => Dispatcher.BeginInvoke(new Action(UpdateUsage));
@@ -170,6 +171,15 @@ namespace LiveCaptionsTranslator
                   (ApiCreditGuard.IsEnabled
                       ? "Fallback when credit runs out: Google & Windows LiveCaptions."
                       : "Credit fallback is off.");
+
+            string dgRemaining = usage.DeepgramStartingBalance > 0
+                ? $"  ·  Remaining {UsageTracker.FormatUSD(usage.DeepgramStartingBalance - usage.DeepgramCost)} of {UsageTracker.FormatUSD(usage.DeepgramStartingBalance)}"
+                : "";
+            DeepgramUsageSummaryText.Text = $"Spent {UsageTracker.FormatUSD(usage.DeepgramCost)}{dgRemaining}";
+            DeepgramUsageDetailText.Text =
+                $"Since {usage.DeepgramSince:yyyy-MM-dd HH:mm}  ·  This session {UsageTracker.FormatUSD(UsageTracker.DeepgramSessionCost)}\n" +
+                $"Streamed audio: {usage.DeepgramSeconds / 60:0.0} min" +
+                (usage.DeepgramHasUnpricedUsage ? "\nSome usage was from a model with an unknown price and is not included." : "");
         }
 
         private void TranscriptionSourceBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -285,6 +295,45 @@ namespace LiveCaptionsTranslator
             {
                 UsageTracker.Reset(StartingBalanceBox.Value ?? UsageTracker.StartingBalance);
                 ApiCreditGuard.Reset();
+            }
+        }
+
+        private void DeepgramSetBalanceButton_Click(object sender, RoutedEventArgs e)
+        {
+            UsageTracker.SetDeepgramStartingBalance(DeepgramStartingBalanceBox.Value ?? 0);
+        }
+
+        private void DeepgramResetUsageButton_Click(object sender, RoutedEventArgs e)
+        {
+            var result = System.Windows.MessageBox.Show(this,
+                "Reset Deepgram's spent counter to zero and use the balance entered above?",
+                "Reset Deepgram Counter", System.Windows.MessageBoxButton.OKCancel, System.Windows.MessageBoxImage.Question);
+            if (result == System.Windows.MessageBoxResult.OK)
+            {
+                UsageTracker.ResetDeepgram(DeepgramStartingBalanceBox.Value ?? UsageTracker.DeepgramStartingBalance);
+            }
+        }
+
+        private async void DeepgramSyncBalanceButton_Click(object sender, RoutedEventArgs e)
+        {
+            DeepgramSyncBalanceButton.IsEnabled = false;
+            try
+            {
+                double balance = await DeepgramTranscriber.FetchBalanceAsync();
+                UsageTracker.ResetDeepgram(balance);
+                DeepgramStartingBalanceBox.Value = Math.Round(balance, 4);
+                System.Windows.MessageBox.Show(this,
+                    $"Synced Deepgram balance: {UsageTracker.FormatUSD(balance)}.",
+                    "Sync Deepgram Balance", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show(this, ex.Message, "Sync Deepgram Balance",
+                    System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+            }
+            finally
+            {
+                DeepgramSyncBalanceButton.IsEnabled = true;
             }
         }
 

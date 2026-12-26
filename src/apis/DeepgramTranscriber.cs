@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -37,9 +38,14 @@ namespace LiveCaptionsTranslator.apis
         private const int MAX_KEYTERMS = 80;
         private const int MAX_KEYTERM_CHARS = 1500;
 
+        private static readonly HttpClient apiClient = new()
+        {
+            Timeout = TimeSpan.FromSeconds(10)
+        };
         private static readonly object stateLock = new();
         private static CancellationTokenSource? runCTS = null;
         private static long currentRunId = 0;
+        private static int balanceAutoSyncAttempted = 0;
 
         public static event Action? StatusChanged;
 
@@ -103,6 +109,94 @@ namespace LiveCaptionsTranslator.apis
                               "Paste the key again in API Setting → Speech Recognition.");
 
             return (key, "");
+        }
+
+        /// <summary>
+        /// Queries Deepgram's REST API for the current project's remaining USD credit balance.
+        /// Requires an API key with project/billing read scope (e.g. Member / Admin / billing:read).
+        /// </summary>
+        public static async Task<double> FetchBalanceAsync(CancellationToken token = default)
+        {
+            var (apiKey, keyError) = ResolveApiKey();
+            if (apiKey == null)
+                throw new InvalidOperationException(keyError);
+
+            using var projReq = new HttpRequestMessage(HttpMethod.Get, "https://api.deepgram.com/v1/projects");
+            projReq.Headers.TryAddWithoutValidation("Authorization", $"Token {apiKey}");
+            using var projResp = await apiClient.SendAsync(projReq, token);
+            string projBody = await projResp.Content.ReadAsStringAsync(token);
+            if (!projResp.IsSuccessStatusCode)
+            {
+                if (projResp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    throw new InvalidOperationException(
+                        $"API key does not have project/billing read permission (HTTP {(int)projResp.StatusCode}). " +
+                        "Enter your remaining balance manually or use a key with billing:read scope.");
+                throw new HttpRequestException($"HTTP {(int)projResp.StatusCode}: {(projBody.Length > 200 ? projBody[..200] : projBody)}");
+            }
+
+            string? projectId = null;
+            using (var projDoc = JsonDocument.Parse(projBody))
+            {
+                if (projDoc.RootElement.TryGetProperty("projects", out var projects) &&
+                    projects.ValueKind == JsonValueKind.Array && projects.GetArrayLength() > 0 &&
+                    projects[0].TryGetProperty("project_id", out var pid))
+                {
+                    projectId = pid.GetString();
+                }
+            }
+            if (string.IsNullOrWhiteSpace(projectId))
+                throw new InvalidOperationException("No Deepgram project was found for this API key.");
+
+            using var balReq = new HttpRequestMessage(HttpMethod.Get, $"https://api.deepgram.com/v1/projects/{projectId}/balances");
+            balReq.Headers.TryAddWithoutValidation("Authorization", $"Token {apiKey}");
+            using var balResp = await apiClient.SendAsync(balReq, token);
+            string balBody = await balResp.Content.ReadAsStringAsync(token);
+            if (!balResp.IsSuccessStatusCode)
+            {
+                if (balResp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    throw new InvalidOperationException(
+                        $"API key does not have billing:read permission (HTTP {(int)balResp.StatusCode}). " +
+                        "Enter your remaining balance manually.");
+                throw new HttpRequestException($"HTTP {(int)balResp.StatusCode}: {(balBody.Length > 200 ? balBody[..200] : balBody)}");
+            }
+
+            double totalUsd = 0;
+            using (var balDoc = JsonDocument.Parse(balBody))
+            {
+                if (balDoc.RootElement.TryGetProperty("balances", out var balances) &&
+                    balances.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in balances.EnumerateArray())
+                    {
+                        string units = item.TryGetProperty("units", out var u) && u.ValueKind == JsonValueKind.String
+                            ? u.GetString() ?? "usd"
+                            : "usd";
+                        if (!units.Equals("usd", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (item.TryGetProperty("amount", out var amt) && amt.ValueKind == JsonValueKind.Number)
+                            totalUsd += amt.GetDouble();
+                    }
+                }
+            }
+            return totalUsd;
+        }
+
+        private static void TryAutoSyncBalanceOnce()
+        {
+            if (UsageTracker.DeepgramStartingBalance > 0)
+                return;
+            if (Interlocked.CompareExchange(ref balanceAutoSyncAttempted, 1, 0) != 0)
+                return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    double balance = await FetchBalanceAsync();
+                    if (balance > 0 && UsageTracker.DeepgramStartingBalance <= 0)
+                        UsageTracker.ResetDeepgram(balance);
+                }
+                catch (Exception) { }
+            });
         }
 
         private static void SetStatus(string status, long? runId = null)
@@ -343,7 +437,9 @@ namespace LiveCaptionsTranslator.apis
         private sealed class SessionState : IDisposable
         {
             public readonly SemaphoreSlim SendLock = new(1, 1);
+            public string Model = TranscriptionSetting.MODEL_DEEPGRAM_NOVA3;
             public bool IsFlux;
+            public bool IsMultilingual;
             public DateTime LastSoundTime = DateTime.UtcNow;
             public DateTime UtteranceStartTime = DateTime.MinValue;
             public DateTime FinalizeSentTime = DateTime.MinValue;
@@ -363,6 +459,10 @@ namespace LiveCaptionsTranslator.apis
                 ? TranscriptionSetting.MODEL_DEEPGRAM_NOVA3
                 : settings.DeepgramModel.Trim();
             bool isFlux = model.StartsWith("flux-", StringComparison.OrdinalIgnoreCase);
+            var languages = settings.GetLanguageList();
+            bool isMultilingual = isFlux
+                ? model.Contains("multi", StringComparison.OrdinalIgnoreCase)
+                : languages.Count != 1 || languages[0].Equals("multi", StringComparison.OrdinalIgnoreCase);
             string url = BuildListenUrl(settings, model, isFlux);
 
             using var ws = new ClientWebSocket();
@@ -390,7 +490,14 @@ namespace LiveCaptionsTranslator.apis
                 return new SessionResult(false, false, $"Connection failed: {code}");
             }
 
-            using var state = new SessionState { IsFlux = isFlux };
+            TryAutoSyncBalanceOnce();
+
+            using var state = new SessionState
+            {
+                Model = model,
+                IsFlux = isFlux,
+                IsMultilingual = isMultilingual
+            };
             SetStatus($"Listening (Deepgram {model})", runId);
 
             using var sessionCTS = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -493,72 +600,89 @@ namespace LiveCaptionsTranslator.apis
             CancellationTokenSource sessionCTS, CancellationToken token)
         {
             var pending = new List<short>(SAMPLES_PER_CHUNK * 4);
-            if (preRoll.Count > 0)
+            double unreportedSeconds = 0;
+            try
             {
-                pending.AddRange(preRoll);
-                await SendAudioAsync(ws, state.SendLock, pending, token);
-                pending.Clear();
-            }
-
-            var lastTick = DateTime.UtcNow;
-            while (!token.IsCancellationRequested && ws.State == WebSocketState.Open)
-            {
-                await Task.Delay(CHUNK_MS, token);
-                var now = DateTime.UtcNow;
-
-                bool hasAudio = false;
-                while (audioQueue.TryDequeue(out var samples))
+                if (preRoll.Count > 0)
                 {
-                    pending.AddRange(samples);
-                    hasAudio = true;
-                }
-                // Loopback delivers nothing while nothing plays; send silent PCM so Deepgram VAD can end the turn.
-                if (!hasAudio)
-                {
-                    int gap = (int)Math.Clamp((now - lastTick).TotalMilliseconds, 0, 500) * LoopbackAudioCapture.SAMPLE_RATE / 1000;
-                    if (gap > 0)
-                        pending.AddRange(new short[gap]);
-                }
-                lastTick = now;
-
-                if (pending.Count > 0)
-                {
-                    if (!IsSilent(pending))
-                        state.LastSoundTime = now;
+                    pending.AddRange(preRoll);
                     await SendAudioAsync(ws, state.SendLock, pending, token);
+                    unreportedSeconds += (double)pending.Count / LoopbackAudioCapture.SAMPLE_RATE;
                     pending.Clear();
                 }
 
-                // Cut very long continuous monologues so subtitles don't lag too far behind.
-                int maxTurn = Translator.Setting.Transcription.MaxTurnSeconds;
-                bool shouldForceEnd = false;
-                lock (state)
+                var lastTick = DateTime.UtcNow;
+                while (!token.IsCancellationRequested && ws.State == WebSocketState.Open)
                 {
-                    if (maxTurn > 0 && state.UtteranceStartTime != DateTime.MinValue &&
-                        now - state.UtteranceStartTime >= TimeSpan.FromSeconds(maxTurn) &&
-                        now - state.FinalizeSentTime >= TimeSpan.FromSeconds(2))
+                    await Task.Delay(CHUNK_MS, token);
+                    var now = DateTime.UtcNow;
+
+                    bool hasAudio = false;
+                    while (audioQueue.TryDequeue(out var samples))
                     {
-                        state.FinalizeSentTime = now;
-                        shouldForceEnd = true;
+                        pending.AddRange(samples);
+                        hasAudio = true;
+                    }
+                    // Loopback delivers nothing while nothing plays; send silent PCM so Deepgram VAD can end the turn.
+                    if (!hasAudio)
+                    {
+                        int gap = (int)Math.Clamp((now - lastTick).TotalMilliseconds, 0, 500) * LoopbackAudioCapture.SAMPLE_RATE / 1000;
+                        if (gap > 0)
+                            pending.AddRange(new short[gap]);
+                    }
+                    lastTick = now;
+
+                    if (pending.Count > 0)
+                    {
+                        if (!IsSilent(pending))
+                            state.LastSoundTime = now;
+                        await SendAudioAsync(ws, state.SendLock, pending, token);
+                        unreportedSeconds += (double)pending.Count / LoopbackAudioCapture.SAMPLE_RATE;
+                        pending.Clear();
+
+                        if (unreportedSeconds >= 2.0)
+                        {
+                            UsageTracker.AddDeepgramTranscription(state.Model, state.IsMultilingual, unreportedSeconds);
+                            unreportedSeconds = 0;
+                        }
+                    }
+
+                    // Cut very long continuous monologues so subtitles don't lag too far behind.
+                    int maxTurn = Translator.Setting.Transcription.MaxTurnSeconds;
+                    bool shouldForceEnd = false;
+                    lock (state)
+                    {
+                        if (maxTurn > 0 && state.UtteranceStartTime != DateTime.MinValue &&
+                            now - state.UtteranceStartTime >= TimeSpan.FromSeconds(maxTurn) &&
+                            now - state.FinalizeSentTime >= TimeSpan.FromSeconds(2))
+                        {
+                            state.FinalizeSentTime = now;
+                            shouldForceEnd = true;
+                        }
+                    }
+                    if (shouldForceEnd)
+                    {
+                        string controlType = state.IsFlux ? "ForceEndTurn" : "Finalize";
+                        await SendTextAsync(ws, state.SendLock, $"{{\"type\":\"{controlType}\"}}", token);
+                    }
+
+                    // Close cleanly after sustained silence to stop per-second billing; reopens automatically on sound.
+                    int silenceMs = Math.Clamp(Translator.Setting.Transcription.SilenceDurationMs, 200, 3000);
+                    var idleClose = TimeSpan.FromMilliseconds(Math.Max(MIN_IDLE_CLOSE_MS, silenceMs + 3500));
+                    if (now - state.LastSoundTime >= idleClose)
+                    {
+                        state.ClosedForIdle = true;
+                        await SendTextAsync(ws, state.SendLock, "{\"type\":\"CloseStream\"}", token);
+                        // Ensure ReceiveLoopAsync finishes promptly even if the network drops right after CloseStream.
+                        sessionCTS.CancelAfter(TimeSpan.FromSeconds(3));
+                        return;
                     }
                 }
-                if (shouldForceEnd)
-                {
-                    string controlType = state.IsFlux ? "ForceEndTurn" : "Finalize";
-                    await SendTextAsync(ws, state.SendLock, $"{{\"type\":\"{controlType}\"}}", token);
-                }
-
-                // Close cleanly after sustained silence to stop per-second billing; reopens automatically on sound.
-                int silenceMs = Math.Clamp(Translator.Setting.Transcription.SilenceDurationMs, 200, 3000);
-                var idleClose = TimeSpan.FromMilliseconds(Math.Max(MIN_IDLE_CLOSE_MS, silenceMs + 3500));
-                if (now - state.LastSoundTime >= idleClose)
-                {
-                    state.ClosedForIdle = true;
-                    await SendTextAsync(ws, state.SendLock, "{\"type\":\"CloseStream\"}", token);
-                    // Ensure ReceiveLoopAsync finishes promptly even if the network drops right after CloseStream.
-                    sessionCTS.CancelAfter(TimeSpan.FromSeconds(3));
-                    return;
-                }
+            }
+            finally
+            {
+                if (unreportedSeconds > 0)
+                    UsageTracker.AddDeepgramTranscription(state.Model, state.IsMultilingual, unreportedSeconds);
             }
         }
 

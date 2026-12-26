@@ -631,9 +631,12 @@ namespace LiveCaptionsTranslator.utils
             string listening = transcription.IsExternalStt
                 ? (SpeechTranscriber.IsRunning ? SpeechTranscriber.Status : "Not listening")
                 : "Using Windows LiveCaptions";
-            string credit = UsageTracker.StartingBalance > 0
+            string openAiCredit = UsageTracker.StartingBalance > 0
                 ? $"{UsageTracker.FormatUSD(UsageTracker.RemainingBalance)} left"
                 : $"{UsageTracker.FormatUSD(UsageTracker.TotalCost)} spent";
+            string credit = transcription.IsDeepgram && (UsageTracker.DeepgramStartingBalance > 0 || UsageTracker.DeepgramTotalCost > 0)
+                ? $"OpenAI {openAiCredit} · DG {(UsageTracker.DeepgramStartingBalance > 0 ? $"{UsageTracker.FormatUSD(UsageTracker.DeepgramRemainingBalance)} left" : $"{UsageTracker.FormatUSD(UsageTracker.DeepgramTotalCost)} spent")}"
+                : openAiCredit;
             return [listening, $"{credit}  ·  Translating with {ApiCreditGuard.TranslationRoute}"];
         }
 
